@@ -108,6 +108,9 @@ fn allocator_flags() -> u32 {
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
+const STREAMING_BUDGET_MIN: u64 = 14 << 30;
+const MID_BUDGET_MIN: u64 = 6 << 30;
+const ROOMY_HEADROOM_MIN: u64 = 4 << 30;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
     if let Some(raw) = override_mb
@@ -117,8 +120,17 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
+        Some(f)
+            if f.budget >= STREAMING_BUDGET_MIN
+                && f.target().saturating_sub(f.used) >= ROOMY_HEADROOM_MIN =>
+        {
             BLOCK_STREAMING
+        }
+        Some(f)
+            if f.budget >= MID_BUDGET_MIN
+                && f.target().saturating_sub(f.used) >= ROOMY_HEADROOM_MIN =>
+        {
+            BLOCK
         }
         Some(_) => BLOCK_COMPACT,
         None => BLOCK,
@@ -509,12 +521,15 @@ mod tests {
 
     #[test]
     fn streaming_blocks_require_budget_and_headroom() {
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
+        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 << 30 });
         let small = card(5 << 30, 0);
-        let roomy = card(7 << 30, 1 << 30);
+        let mid_12g = card(11 << 30, 1 << 30);
+        let roomy = card(15 << 30, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, mid_12g), BLOCK);
         assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(15 << 30, 11 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);

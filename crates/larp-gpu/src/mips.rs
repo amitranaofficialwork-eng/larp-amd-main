@@ -2223,6 +2223,10 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
     Some(u32::from(desc.MipLevels) * slices)
 }
 
+/// Frames between background fragmentation probes while VRAM stays below
+/// `target - 256 MiB`, so sparse heaps are compacted before reaching the cliff.
+const COMPACT_IDLE_INTERVAL: u64 = 120;
+
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
@@ -2233,7 +2237,7 @@ fn check_compaction() {
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
-    let Some(card_over) = compaction_pressure(figures, always) else { return };
+    let Some(card_over) = compaction_pressure_at(figures, always, crate::frame::current()) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
@@ -2258,6 +2262,12 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
         _ if always => Some(false),
         _ => None,
     }
+}
+
+fn compaction_pressure_at(figures: Option<(u64, u64)>, always: bool, frame: u64) -> Option<bool> {
+    compaction_pressure(figures, always).or_else(|| {
+        (figures.is_some() && frame % COMPACT_IDLE_INTERVAL == 0).then_some(false)
+    })
 }
 
 fn compact(m: &mut Mips, sparse: &[u64]) {
@@ -3646,6 +3656,24 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn compaction_checks_periodically_below_pressure_and_every_frame_near_target() {
+        use super::{COMPACT_IDLE_INTERVAL, compaction_pressure_at};
+
+        let target = 10u64 << 30;
+        let idle_used = 5u64 << 30;
+        let near_used = target - (128 << 20);
+        let over_used = target + (64 << 20);
+
+        assert_eq!(compaction_pressure_at(Some((idle_used, target)), false, 1), None);
+        assert_eq!(compaction_pressure_at(Some((idle_used, target)), false, COMPACT_IDLE_INTERVAL), Some(false));
+        assert_eq!(compaction_pressure_at(Some((idle_used, target)), true, 1), Some(false));
+        assert_eq!(compaction_pressure_at(Some((near_used, target)), false, 1), Some(false));
+        assert_eq!(compaction_pressure_at(Some((over_used, target)), false, 1), Some(true));
+        assert_eq!(compaction_pressure_at(None, false, COMPACT_IDLE_INTERVAL), None);
+        assert_eq!(compaction_pressure_at(None, true, 1), Some(false));
     }
 }
 
