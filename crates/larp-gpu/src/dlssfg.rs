@@ -78,6 +78,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12QueryHeap,
@@ -91,6 +92,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, succeeded};
@@ -1037,10 +1039,41 @@ impl Drop for NgxFeature {
 }
 
 /// One of our pictures to show.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum Shown {
     Generated(usize),
     Kept,
+}
+
+/// A queued picture awaiting its presentation deadline on [`pacer`].
+struct WaitingPicture {
+    at: Instant,
+    shown: Shown,
+    gen_fence: u64,
+    submitted: Instant,
+}
+
+/// `LARP_FG_PACE_MADE`: pace remaining frames of each FG cycle from when the
+/// GPU finishes generating the first frame rather than from the title's CPU
+/// Present (default on; `0` / `off` / `false` restores old timing).
+fn pace_made_for(env: Option<&str>) -> bool {
+    !matches!(
+        env.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn pace_made() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| pace_made_for(std::env::var("LARP_FG_PACE_MADE").ok().as_deref()))
+}
+
+fn midpoint_shift(submitted: Instant, gen_done: Instant, interval: Duration, step: Duration, each: u32) -> Duration {
+    let lag = gen_done.saturating_duration_since(submitted);
+    let slack = interval
+        .saturating_sub(step.saturating_mul(each))
+        .saturating_sub(Duration::from_millis(1));
+    lag.min(slack)
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -1063,7 +1096,7 @@ struct Presenting {
     /// Things lists of ours name, each until our fence passes its value.
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
-    waiting: VecDeque<(Instant, Shown)>,
+    waiting: VecDeque<WaitingPicture>,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
@@ -1303,7 +1336,7 @@ impl Presenting {
     /// pictures are let go and the title's own picture stays, to be shown
     /// first (it is due).
     fn catch_up(&mut self) {
-        self.waiting.retain(|(_, shown)| match shown {
+        self.waiting.retain(|w| match w.shown {
             Shown::Generated(_) => {
                 DROPPED.fetch_add(1, Relaxed);
                 false
@@ -2092,7 +2125,8 @@ fn queue_shown(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.waiting.push_back((Instant::now(), Shown::Kept));
+        let at = Instant::now();
+        p.waiting.push_back(WaitingPicture { at, shown: Shown::Kept, gen_fence: 0, submitted: now });
         drop(presenting);
         WAITING.notify_one();
         return true;
@@ -2107,19 +2141,37 @@ fn queue_shown(
     // picture is presented at once (by the pacer, which alone presents) and
     // nothing else waits for it.
     if generator == Generator::Fsr && crate::fsrfg::proxy() {
-        p.waiting.push_back((Instant::now(), Shown::Kept));
+        let at = Instant::now();
+        p.waiting.push_back(WaitingPicture { at, shown: Shown::Kept, gen_fence: 0, submitted: now });
         drop(presenting);
         WAITING.notify_one();
         return true;
     }
-    // The first generated frame now; the others and the title's own at
-    // even steps of its frame time.
-    p.waiting.push_back((now, Shown::Generated(0)));
+    // The first generated frame after GPU generation finishes (when
+    // `LARP_FG_PACE_MADE` is active), then the others and the title's own at
+    // even steps shifted to the GPU-work midpoint.
+    let gen_fence = p.sent;
+    p.waiting.push_back(WaitingPicture {
+        at: now,
+        shown: Shown::Generated(0),
+        gen_fence,
+        submitted: now,
+    });
     let step = p.interval / (each + 1);
     for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+        p.waiting.push_back(WaitingPicture {
+            at: now + step * k,
+            shown: Shown::Generated(k as usize),
+            gen_fence,
+            submitted: now,
+        });
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back(WaitingPicture {
+        at: now + step * each,
+        shown: Shown::Kept,
+        gen_fence,
+        submitted: now,
+    });
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2216,30 +2268,94 @@ fn present_on(swap_chain: &IDXGISwapChain3) {
     shown_pacing();
 }
 
+struct FenceEvent(Option<HANDLE>);
+
+impl Drop for FenceEvent {
+    fn drop(&mut self) {
+        if let Some(ev) = self.0.take() {
+            // SAFETY: Win32 event handle created by this thread.
+            let _ = unsafe { CloseHandle(ev) };
+        }
+    }
+}
+
+fn wait_fence_event(fence: &ID3D12Fence, value: u64, event: Option<HANDLE>, max_wait: Duration) {
+    // SAFETY: live fence COM reference.
+    if unsafe { fence.GetCompletedValue() } >= value {
+        return;
+    }
+    if let Some(ev) = event
+        && unsafe { fence.SetEventOnCompletion(value, ev) }.is_ok()
+    {
+        let ms = max_wait.as_millis().clamp(1, 100) as u32;
+        // SAFETY: valid auto-reset event handle.
+        unsafe { WaitForSingleObject(ev, ms) };
+        return;
+    }
+    let until = Instant::now() + max_wait;
+    while unsafe { fence.GetCompletedValue() } < value && Instant::now() < until {
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // SAFETY: plain Win32 auto-reset event used exclusively by this thread.
+    let event = FenceEvent(unsafe { CreateEventW(None, false, false, None) }.ok());
     let mut presenting = held(&PRESENTING);
     loop {
-        let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
-        presenting = match due {
+        let front = presenting.as_ref().and_then(|p| {
+            let item = p.waiting.front()?;
+            Some((item.at, item.shown, item.gen_fence, p.fence.clone(), p.interval))
+        });
+        presenting = match front {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-            Some(at) => {
+            Some((at, shown, gen_fence, fence, interval)) => {
                 let now = Instant::now();
                 if at > now {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
+                    let pace = pace_made() && matches!(shown, Shown::Generated(0)) && gen_fence != 0;
+                    // Drop locks before waiting on the GPU fence so the title thread
+                    // never stalls behind frame generation completion.
+                    drop(presenting);
+                    let gen_done = if pace {
+                        wait_fence_event(&fence, gen_fence, event.0, interval.min(Duration::from_millis(100)));
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
                     // [`SHOWING`] first; what waits may have been let go
                     // meanwhile.
-                    drop(presenting);
                     let showing = held(&SHOWING);
                     let mut presenting = held(&PRESENTING);
                     let chain = presenting.as_mut().and_then(|p| {
-                        let due = p.waiting.front().is_some_and(|(at, _)| *at <= Instant::now());
-                        let (_, shown) = if due { p.waiting.pop_front()? } else { return None };
+                        let ready = p.waiting.front().is_some_and(|w| {
+                            if let Some(done) = gen_done {
+                                w.gen_fence == gen_fence && w.shown == Shown::Generated(0) && w.at <= done
+                            } else {
+                                w.at <= Instant::now()
+                            }
+                        });
+                        let popped = if ready { p.waiting.pop_front()? } else { return None };
+                        if let Some(done) = gen_done {
+                            let each = p.waiting.iter().filter(|w| w.gen_fence == popped.gen_fence).count() as u32;
+                            if each > 0 {
+                                let step = p.interval / (each + 1);
+                                let shift = midpoint_shift(popped.submitted, done, p.interval, step, each);
+                                if !shift.is_zero() {
+                                    for item in &mut p.waiting {
+                                        if item.gen_fence == popped.gen_fence {
+                                            item.at += shift;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown)
+                        p.show(host, popped.shown)
                     });
                     drop(presenting);
                     if let Some(chain) = chain {
@@ -2358,4 +2474,38 @@ pub(crate) fn report(frames: f64) {
         FEATURES[fsr].load(Relaxed),
         COPIES_MADE.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pace_made_defaults_on_and_respects_disable() {
+        assert!(pace_made_for(None));
+        assert!(pace_made_for(Some("")));
+        assert!(pace_made_for(Some("1")));
+        assert!(pace_made_for(Some("on")));
+        assert!(!pace_made_for(Some("0")));
+        assert!(!pace_made_for(Some("off")));
+        assert!(!pace_made_for(Some("false")));
+    }
+
+    #[test]
+    fn midpoint_shift_moves_kept_frame_to_gpu_midpoint_without_overrun() {
+        let submitted = Instant::now();
+        let interval = Duration::from_micros(16_667); // 60 fps base
+        let step = interval / 2;
+
+        // Normal 4 ms GPU generate lag shifts Kept from +8.33 ms to +12.33 ms (< 16.67 ms).
+        let shift = midpoint_shift(submitted, submitted + Duration::from_millis(4), interval, step, 1);
+        assert_eq!(shift, Duration::from_millis(4));
+
+        // Heavy 12 ms GPU lag clamps shift to keep Kept safely ahead of the next title Present.
+        let clamped = midpoint_shift(submitted, submitted + Duration::from_millis(12), interval, step, 1);
+        assert_eq!(
+            clamped,
+            interval - step - Duration::from_millis(1)
+        );
+    }
 }

@@ -7755,7 +7755,11 @@ impl Module {
                 return false;
             }
             match &self.insts[id as usize].op {
-                Op::Bin(..) | Op::Cmp(..) | Op::Select(..) | Op::Cast(..) => true,
+                Op::Bin(..)
+                | Op::Cmp(..)
+                | Op::Select(..)
+                | Op::Cast(..)
+                | Op::Extract(..) => true,
                 Op::Call(f, args) => {
                     let f = &self.funcs[*f as usize];
                     f.attr == Some(Attr::ReadNone)
@@ -7807,7 +7811,7 @@ impl Module {
         }
 
         let mut any_changed = false;
-        for _ in 0..8 {
+        for _ in 0..16 {
             let tree = self.dominator_tree();
             if tree.order.len() < 3 {
                 break;
@@ -11576,6 +11580,69 @@ mod pr3145_tests {
         assert_eq!(count_in(entry, "dx.op.annotateHandle"), 1);
         assert_eq!(count_in(left, "dx.op.createHandleFromHeap"), 0);
         assert_eq!(count_in(right, "dx.op.createHandleFromHeap"), 0);
+    }
+
+    #[test]
+    fn hoist_heap_handles_lifts_extracted_uniform_indices_and_preserves_nonuniform() {
+        let Diamond {
+            k: Kit {
+                mut m,
+                b: entry,
+                pure: _,
+                reads,
+                writes,
+            },
+            x: _,
+            y: _,
+            c: _,
+            then: left,
+            other: right,
+            join: _,
+        } = diamond();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let agg_ty = m.named_struct("test.pair", vec![i32t, i32t]);
+        let row_ty = m.func_ty(agg_ty, vec![i32t]);
+        let row_fn = m.function("test.load.pair", row_ty, Some(Attr::ReadNone), false);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(i32t, vec![i32t, i32t, props_ty]);
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let (k11, k0, k218, k216) = (m.i32(11), m.i32(0), m.i32(218), m.i32(216));
+        let f_false = m.bool(false);
+        let f_true = m.bool(true);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+
+        let pair = m.call(entry, row_fn, vec![k0]);
+        for b in [left, right] {
+            let uniform_idx = m.extract(b, pair, 0);
+            let h_u = m.call(b, heap, vec![k218, uniform_idx, f_false, f_false]);
+            let ah_u = m.call(b, ann, vec![k216, h_u, props]);
+            let bk = m.i32(b as u32);
+            m.call(b, writes, vec![ah_u, bk]);
+
+            let nu_idx = m.call(b, reads, vec![bk, k0]);
+            let h_nu = m.call(b, heap, vec![k218, nu_idx, f_false, f_true]);
+            let ah_nu = m.call(b, ann, vec![k216, h_nu, props]);
+            m.call(b, writes, vec![ah_nu, bk]);
+        }
+
+        m.optimise(ALL);
+        let count_in = |blk: usize, op_name: &str| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| match &m.insts[id as usize].op {
+                    Op::Call(f, _) => m.funcs[*f as usize].name == op_name,
+                    _ => false,
+                })
+                .count()
+        };
+        assert_eq!(count_in(entry, "dx.op.createHandleFromHeap"), 1);
+        assert_eq!(count_in(entry, "dx.op.annotateHandle"), 1);
+        assert_eq!(count_in(left, "dx.op.createHandleFromHeap"), 1);
+        assert_eq!(count_in(right, "dx.op.createHandleFromHeap"), 1);
     }
 
     #[test]
