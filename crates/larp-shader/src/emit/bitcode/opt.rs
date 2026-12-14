@@ -750,11 +750,20 @@ impl Module {
             self.coalesce_raw_reads();
         }
         if passes & GUARDS != 0 && passes & (REUSE | FIXED) != 0 {
-            // Retyping and widening can expose matches after the first walk.
-            self.merge(passes & (REUSE | FIXED));
+            // Retyping, widening and descriptor placement can expose matches
+            // and single-value phis after the first walk.
+            self.merge(passes & (REUSE | FIXED | FOLD));
+            if passes & FOLD != 0 && self.fold_uniform_wave_reads() {
+                self.merge(passes & (REUSE | FIXED | FOLD));
+            }
+        } else if passes & FOLD != 0 && passes & (FIXED | WIDE | LOADS) != 0 {
+            self.collapse_trivial_phis();
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             self.narrow_raw_loads();
+        }
+        if passes & FOLD != 0 {
+            self.collapse_trivial_phis();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -1689,10 +1698,6 @@ impl Module {
             let n = self.low_ones_width(bits)?;
             return (self.unsigned_max(n, 32, 6) <= 31).then_some(n);
         }
-        if self.keep_first_lane {
-            // (an AMD host's pixel program: the reads are the workaround, `set_keep_first_lane`)
-            return None;
-        }
         let x = self
             .unary_arg(v, "dx.op.waveReadLaneFirst.i32", 118)
             .or_else(|| {
@@ -1701,11 +1706,17 @@ impl Module {
                 };
                 (self.int_value(opcode) == Some(117)).then_some(x)
             })?;
+        // A compile-time literal cannot hold a per-lane VGPR value, so folding it
+        // preserves AMD pixel heap-handle scalarization while enabling downstream dedup.
+        if self.keep_first_lane && !matches!(x, V::Const(_)) {
+            // (an AMD host's pixel program: the reads are the workaround, `set_keep_first_lane`)
+            return None;
+        }
         // Every legal source lane has the same value. The DXIL result is
         // undefined on inactive sources and helpers. In particular, replacing
         // both reads of a uniform value in the ballot + helper fallback lets the
         // selects collapse and leaves any independent ballot users intact.
-        self.uniform_value(x, uniform).then_some(x)
+        (matches!(x, V::Const(_)) || self.uniform_value(x, uniform)).then_some(x)
     }
 
     fn quad_float_read(&self, v: V, reads: &HashSet<V>) -> Option<(V, u64)> {
@@ -4215,8 +4226,39 @@ impl Module {
         pending.clear();
     }
 
+    /// Marks handles (including `createHandleFromHeap` wrapped by `annotateHandle`)
+    /// that feed `dx.op.getDimensions`, which must stay `nonUniformIndex = true`
+    /// and keep distinct index expressions on AMD drivers (`amdxc64.dll+0x861b9f`).
+    fn get_dimensions_handles(&self) -> Vec<bool> {
+        let mut keep_nu = vec![false; self.insts.len()];
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                let Some(inst) = self.insts.get(id as usize) else { continue };
+                if let Op::Call(f, args) = &inst.op
+                    && self.funcs.get(*f as usize).is_some_and(|func| func.name == "dx.op.getDimensions")
+                    && let Some(&V::Inst(mut h)) = args.get(1)
+                {
+                    if let Some(slot) = keep_nu.get_mut(h as usize) {
+                        *slot = true;
+                    }
+                    if let Some(h_inst) = self.insts.get(h as usize)
+                        && let Op::Call(af, aargs) = &h_inst.op
+                        && self.funcs.get(*af as usize).is_some_and(|func| func.name == "dx.op.annotateHandle")
+                        && let Some(&V::Inst(inner)) = aargs.get(1)
+                    {
+                        h = inner;
+                        if let Some(slot) = keep_nu.get_mut(h as usize) {
+                            *slot = true;
+                        }
+                    }
+                }
+            }
+        }
+        keep_nu
+    }
+
     /// Per instruction: how the handles `createHandleFromHeap` makes with it as their index
-    /// take it (`1` = uniform, `2` = non-uniform, `0` = none).
+    /// take it (`1` = uniform, `2` = non-uniform `getDimensions`, `0` = none).
     ///
     /// Keeps a `getDimensions` non-uniform handle's index separate from a uniform load handle's
     /// index in [`Self::merge`] so AMD's `amdxc64` does not crash (`+0x861b9f`, read `0x8`,
@@ -4224,6 +4266,7 @@ impl Module {
     fn heap_index_kinds(&self) -> Vec<u8> {
         const UNIFORM_INDEX: u8 = 1;
         const NON_UNIFORM_INDEX: u8 = 2;
+        let keep_nu = self.get_dimensions_handles();
         let mut kinds = vec![0u8; self.insts.len()];
         for blk in &self.blocks {
             for &id in &blk.body {
@@ -4239,12 +4282,62 @@ impl Module {
                 if let Some(slot) = kinds.get_mut(index as usize) {
                     *slot |= match self.int_k(flag) {
                         Some((_, 0)) => UNIFORM_INDEX,
-                        _ => NON_UNIFORM_INDEX,
+                        _ if keep_nu[id as usize] => NON_UNIFORM_INDEX,
+                        _ => 0,
                     };
                 }
             }
         }
         kinds
+    }
+
+    /// Collapses single-value phis (and transitive chains of them) exposed
+    /// after descriptor placement or late load narrowing.
+    fn collapse_trivial_phis(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let mut changed = false;
+        let mut again = true;
+        while again {
+            again = false;
+            for blk in &self.blocks {
+                for &p in &blk.phis {
+                    if repl[p as usize].is_some() {
+                        continue;
+                    }
+                    let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                        continue;
+                    };
+                    let mut one = None;
+                    let mut same = true;
+                    for &(v, _) in incoming {
+                        let v = resolve(&repl, v);
+                        if v == V::Inst(p) {
+                            continue;
+                        }
+                        match one {
+                            None => one = Some(v),
+                            Some(o) if o == v => {}
+                            Some(_) => {
+                                same = false;
+                                break;
+                            }
+                        }
+                    }
+                    if let (true, Some(v)) = (same, one) {
+                        repl[p as usize] = Some(v);
+                        again = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.rewrite_values(&repl);
+        }
+        changed
     }
 
     /// One walk over the dominator tree. Returns whether anything changed.
@@ -6487,23 +6580,27 @@ impl Module {
                 _ => false,
             }
         };
-        for id in 0..self.insts.len() as u32 {
-            if matches!(
-                self.insts[id as usize].op,
-                Op::Bin(..)
-                    | Op::Cmp(..)
-                    | Op::Cast(..)
-                    | Op::Extract(..)
-                    | Op::Select(..)
-                    | Op::Phi(..)
-                    | Op::Call(..)
-            ) {
-                uni[id as usize] = true;
+        let mut live = Vec::new();
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                live.push(id);
+                if matches!(
+                    self.insts[id as usize].op,
+                    Op::Bin(..)
+                        | Op::Cmp(..)
+                        | Op::Cast(..)
+                        | Op::Extract(..)
+                        | Op::Select(..)
+                        | Op::Phi(..)
+                        | Op::Call(..)
+                ) {
+                    uni[id as usize] = true;
+                }
             }
         }
         loop {
             let mut changed = false;
-            for id in 0..self.insts.len() as u32 {
+            for &id in &live {
                 if uni[id as usize] && !op_uniform(id, &uni) {
                     uni[id as usize] = false;
                     changed = true;
@@ -6521,32 +6618,7 @@ impl Module {
     /// provably wave-uniform.
     fn fold_uniform_wave_reads(&mut self) -> bool {
         let uni = self.wave_uniform_set();
-        // Keep `nonUniformIndex = true` on handles that feed `dx.op.getDimensions`
-        // (directly or via `annotateHandle`) to prevent AMD `amdxc64.dll+0x861b9f` crashes.
-        let mut keep_nu = vec![false; self.insts.len()];
-        for blk in &self.blocks {
-            for &id in &blk.body {
-                let Some(inst) = self.insts.get(id as usize) else { continue };
-                if let Op::Call(f, args) = &inst.op
-                    && self.funcs.get(*f as usize).is_some_and(|func| func.name == "dx.op.getDimensions")
-                    && let Some(&V::Inst(mut h)) = args.get(1)
-                {
-                    if let Some(slot) = keep_nu.get_mut(h as usize) {
-                        *slot = true;
-                    }
-                    if let Some(h_inst) = self.insts.get(h as usize)
-                        && let Op::Call(af, aargs) = &h_inst.op
-                        && self.funcs.get(*af as usize).is_some_and(|func| func.name == "dx.op.annotateHandle")
-                        && let Some(&V::Inst(inner)) = aargs.get(1)
-                    {
-                        h = inner;
-                        if let Some(slot) = keep_nu.get_mut(h as usize) {
-                            *slot = true;
-                        }
-                    }
-                }
-            }
-        }
+        let keep_nu = self.get_dimensions_handles();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut clear_nu: Vec<usize> = Vec::new();
         let mut any_repl = false;
@@ -6554,28 +6626,52 @@ impl Module {
             V::Const(_) | V::Global(_) | V::Func(_) => true,
             V::Inst(u) => uni[u as usize],
         };
-        for (id, inst) in self.insts.iter().enumerate() {
-            if let Op::Call(f, args) = &inst.op {
-                let name = self.funcs[*f as usize].name.as_str();
-                if name.starts_with("dx.op.waveReadLaneFirst.")
-                    && !self.keep_first_lane
-                    && args
-                        .first()
-                        .is_some_and(|&op| self.int_k(op) == Some((32, 118)))
-                    && let Some(&arg) = args.get(1)
-                    && is_u(arg)
+        // Track (index, is_sampler) pairs that already have a uniform handle
+        // (`nonUniformIndex == false`); any matching `nonUniformIndex == true` handle
+        // for the same provably uniform index (not feeding `getDimensions`) can safely
+        // reuse the uniform form even when `keep_non_uniform` is active.
+        let mut uniform_handles: HashSet<(V, u64)> = HashSet::new();
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.createHandleFromHeap"
+                    && let (Some(&idx), Some(&samp), Some(&nu)) =
+                        (args.get(1), args.get(2), args.get(3))
+                    && self.int_k(nu) == Some((1, 0))
+                    && let Some((_, is_sampler)) = self.int_k(samp)
                 {
-                    repl[id] = Some(arg);
-                    any_repl = true;
-                } else if name == "dx.op.createHandleFromHeap"
-                    && !self.keep_non_uniform
-                    && !keep_nu[id]
-                    && let Some(&idx) = args.get(1)
-                    && let Some(&nu) = args.get(3)
-                    && self.int_k(nu) == Some((1, 1))
-                    && is_u(idx)
-                {
-                    clear_nu.push(id);
+                    uniform_handles.insert((idx, is_sampler));
+                }
+            }
+        }
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, args) = &self.insts[id as usize].op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    if name.starts_with("dx.op.waveReadLaneFirst.")
+                        && args
+                            .first()
+                            .is_some_and(|&op| self.int_k(op) == Some((32, 118)))
+                        && let Some(&arg) = args.get(1)
+                        && (!self.keep_first_lane || matches!(arg, V::Const(_)))
+                        && is_u(arg)
+                    {
+                        repl[id as usize] = Some(arg);
+                        any_repl = true;
+                    } else if name == "dx.op.createHandleFromHeap"
+                        && !keep_nu[id as usize]
+                        && let Some(&idx) = args.get(1)
+                        && let Some(&samp) = args.get(2)
+                        && let Some(&nu) = args.get(3)
+                        && self.int_k(nu) == Some((1, 1))
+                        && is_u(idx)
+                        && (!self.keep_non_uniform
+                            || self
+                                .int_k(samp)
+                                .is_some_and(|(_, is_sampler)| uniform_handles.contains(&(idx, is_sampler))))
+                    {
+                        clear_nu.push(id as usize);
+                    }
                 }
             }
         }
@@ -11777,6 +11873,113 @@ mod pr3145_tests {
             }),
             "the kept first-lane read was folded away"
         );
+    }
+
+    #[test]
+    fn kept_first_lane_folds_constants_but_preserves_dynamic_reads() {
+        let Diamond {
+            k: Kit {
+                mut m,
+                b: entry,
+                pure: _,
+                reads,
+                writes,
+            },
+            x: _,
+            y: _,
+            c: _,
+            then: left,
+            other: right,
+            join: _,
+        } = diamond();
+        m.set_keep_first_lane(true);
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let h_ty = m.int(32);
+        let k0 = m.i32(0);
+        let k67 = m.i32(67);
+        let k999999 = m.i32(999999);
+        let f_false = m.bool(false);
+        let f_true = m.bool(true);
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let k11 = m.i32(11);
+        let props_ty = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+        let props = m.aggregate(props_ty, &[k11, k0]);
+        let heap_ty = m.func_ty(h_ty, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let ann_ty = m.func_ty(h_ty, vec![i32t, h_ty, props_ty]);
+        let ann = m.function("dx.op.annotateHandle", ann_ty, Some(Attr::ReadNone), false);
+        let umin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let umin_fn = m.function("dx.op.binary.i32", umin_ty, Some(Attr::ReadNone), false);
+        let (k218, k216, k40) = (m.i32(218), m.i32(216), m.i32(40));
+
+        for b in [left, right] {
+            let rd_const = m.emit_dx_op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[k67]);
+            let hs = m.call(b, heap, vec![k218, rd_const, f_true, f_false]);
+            let rd_u = m.emit_dx_op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[gid]);
+            let clamped = m.call(b, umin_fn, vec![k40, rd_u, k999999]);
+            let hv = m.call(b, heap, vec![k218, clamped, f_false, f_false]);
+            let ah = m.call(b, ann, vec![k216, hv, props]);
+            let _ = reads;
+            m.call(b, writes, vec![hs, ah]);
+        }
+
+        m.optimise(ALL);
+        let count = |blk: usize, op: &str| {
+            m.blocks[blk]
+                .body
+                .iter()
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == op))
+                .count()
+        };
+        assert_eq!(count(entry, "dx.op.waveReadLaneFirst.i32"), 0);
+        assert_eq!(count(entry, "dx.op.createHandleFromHeap"), 1);
+        assert_eq!(count(left, "dx.op.waveReadLaneFirst.i32"), 1);
+        assert_eq!(count(right, "dx.op.waveReadLaneFirst.i32"), 1);
+        assert_eq!(count(left, "dx.op.createHandleFromHeap"), 1);
+        assert_eq!(count(right, "dx.op.createHandleFromHeap"), 1);
+        assert_eq!(count(left, "dx.op.annotateHandle"), 1);
+        assert_eq!(count(right, "dx.op.annotateHandle"), 1);
+    }
+
+    #[test]
+    fn non_uniform_handle_reuses_dominating_uniform_handle_even_when_kept() {
+        let Diamond {
+            k: Kit {
+                mut m,
+                b: entry,
+                writes,
+                ..
+            },
+            then: left,
+            other: right,
+            ..
+        } = diamond();
+        m.set_keep_non_uniform(true);
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k218 = m.i32(218);
+        let f_false = m.bool(false);
+        let f_true = m.bool(true);
+        let gid = m.emit_dx_op(entry, "groupId.i32", Attr::ReadNone, i32t, 94, &[k0]);
+        let heap_ty = m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
+        let heap = m.function("dx.op.createHandleFromHeap", heap_ty, Some(Attr::ReadNone), false);
+        let hu = m.call(entry, heap, vec![k218, gid, f_false, f_false]);
+        let hnu = m.call(left, heap, vec![k218, gid, f_false, f_true]);
+        let hnu2 = m.call(right, heap, vec![k218, gid, f_false, f_true]);
+        m.call(left, writes, vec![hu, hnu]);
+        m.call(right, writes, vec![hu, hnu2]);
+
+        m.optimise(ALL);
+        let count_all = |op: &str| {
+            m.blocks
+                .iter()
+                .flat_map(|b| &b.body)
+                .filter(|&&id| matches!(&m.insts[id as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == op))
+                .count()
+        };
+        assert_eq!(count_all("dx.op.createHandleFromHeap"), 1);
     }
 
     #[test]
