@@ -849,18 +849,24 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let bytes = m.width as usize * n;
+        let slice_span = (m.height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|row_offset| row_offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
         let need = (depth as usize - 1)
             .checked_mul(depth_pitch)
-            .zip((m.height as usize - 1).checked_mul(row_pitch))
-            .and_then(|(depth_offset, row_offset)| depth_offset.checked_add(row_offset))
-            .and_then(|offset| offset.checked_add(bytes))
+            .and_then(|depth_offset| depth_offset.checked_add(slice_span))
             .ok_or(Error::TooSmall)?;
         let (tiled_len, linear_len) = if DETILE {
             (src.len(), dst.len())
         } else {
             (dst.len(), src.len())
         };
-        if tiled_len < self.bytes_from(mip) as usize || linear_len < need || row_pitch < bytes {
+        if tiled_len < self.bytes_from(mip) as usize
+            || linear_len < need
+            || row_pitch < bytes
+            || (depth > 1 && depth_pitch < slice_span)
+        {
             return Err(Error::TooSmall);
         }
         if self.desc.swizzle == Swizzle::LINEAR {

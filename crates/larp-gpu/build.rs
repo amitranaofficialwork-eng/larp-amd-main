@@ -63,6 +63,11 @@ fn main() {
         return;
     }
     let mut build = cc::Build::new();
+    if build.get_compiler().is_like_msvc() {
+        // Enable synchronous C++ stack unwinding so RAII locks (e.g., heaps->lock
+        // in shim.cpp) release cleanly when an allocation throws std::bad_alloc.
+        build.flag("/EHsc");
+    }
     build
         .cpp(true)
         .std("c++17")

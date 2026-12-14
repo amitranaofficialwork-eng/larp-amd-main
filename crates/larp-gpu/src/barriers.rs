@@ -2233,11 +2233,6 @@ mod tests {
         // Out-of-bounds subresource returns None
         assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {

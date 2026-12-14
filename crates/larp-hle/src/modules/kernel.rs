@@ -247,10 +247,10 @@ pub extern "C" fn exit(code: i32) -> ! {
 pub fn save_pipelines_on_console_close() {
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
     }
 
-    extern "system" fn on_console_event(event: u32) -> i32 {
+    unsafe extern "system" fn on_console_event(event: u32) -> i32 {
         // CTRL_C_EVENT, CTRL_BREAK_EVENT, or CTRL_CLOSE_EVENT.
         if event <= 2 {
             larp_gpu::pipeline::save_pipeline_cache();

@@ -1964,6 +1964,9 @@ mod queue_tests {
         release(a);
         release(b);
     }
+    // Serialize tests that inspect pooled `larp_gpu::mips` buffer addresses after drop.
+    static MIP_DESTINATION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn mip_handle_with_buffer(len: u64) -> (u64, *mut u8) {
         let handle = larp_gpu::mips::hand_out(&larp_gpu::mips::Range {
             kind: larp_gpu::mips::Kind::Whole,
@@ -1988,6 +1991,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_unsubmitted_mip_destinations() {
+        let _guard = MIP_DESTINATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let req = Request {
@@ -2019,6 +2023,7 @@ mod queue_tests {
 
     #[test]
     fn close_lane_releases_submitted_unstarted_mip_destinations() {
+        let _guard = MIP_DESTINATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let q = queue_for_test();
         let (handle, ptr) = mip_handle_with_buffer(64);
         let scheduler = scheduler().unwrap();
@@ -2033,7 +2038,7 @@ mod queue_tests {
         };
 
         let req = Request {
-            options: 0,
+            options: ZLIB,
             destination: ptr.cast(),
             _page_offset: 0,
             destination_size: 64,
@@ -2074,6 +2079,7 @@ mod queue_tests {
 
     #[test]
     fn enqueue_on_closed_queue_releases_mip_destination() {
+        let _guard = MIP_DESTINATION_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let q = queue_for_test();
         close(q);
 

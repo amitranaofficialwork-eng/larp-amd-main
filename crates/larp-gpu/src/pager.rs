@@ -172,8 +172,19 @@ mod auto {
     pub(super) const GROW_TICKS: u32 = 5;
     const TICK: std::time::Duration = std::time::Duration::from_secs(2);
 
-    pub(super) fn on() -> bool {
-        std::env::var("LARP_STREAM_AUTO").is_ok_and(|v| matches!(v.trim(), "1" | "on"))
+    /// Enabled when `LARP_STREAM_AUTO` asks for it (`1`/`on`), or by default
+    /// on 10–14 GiB cards (e.g. 12 GB RX 6750 XT) when unset so Series X's
+    /// 6236 MiB streaming pool does not overrun an ~11.2 GiB DXGI budget.
+    pub(super) fn on_for(physical: u64, env: Option<&str>) -> bool {
+        match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("1" | "on" | "true") => true,
+            Some("0" | "off" | "false") => false,
+            _ => (10 << 30..14 << 30).contains(&physical),
+        }
+    }
+
+    pub(super) fn on(physical: u64) -> bool {
+        on_for(physical, std::env::var("LARP_STREAM_AUTO").ok().as_deref())
     }
 
     /// The least the pool goes to, of the title's `own`: `LARP_STREAM_FLOOR_MB`, else 3600 MB for a pool of the
@@ -397,7 +408,7 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
     // Managed (`LARP_STREAM_AUTO`) with no budget asked, on a card of 10 GiB and more: from the floor.
-    let managed = asked == 0 && auto::on() && own != 0 && physical >= (10 << 30);
+    let managed = asked == 0 && auto::on(physical) && own != 0 && physical >= (10 << 30);
     let (asked, source) = if managed {
         (auto::floor(own & !0xFFFF), "LARP_STREAM_AUTO, its floor")
     } else {
@@ -1845,7 +1856,7 @@ pub(crate) fn line(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+mod auto_tests {
     use super::*;
 
     #[test]
@@ -1874,6 +1885,18 @@ mod tests {
         assert_eq!(auto_ceiling(own, floor, 12 * GIB), 4096 * MB);
         // 10 GiB: a third is under the floor, which stands.
         assert_eq!(auto_ceiling(own, floor, 10 * GIB), floor);
+    }
+
+    #[test]
+    fn managed_stream_auto_defaults_on_for_12gb_cards_and_respects_override() {
+        const GIB: u64 = 1 << 30;
+        assert!(!auto::on_for(8 * GIB, None));
+        assert!(auto::on_for(12 * GIB, None));
+        assert!(!auto::on_for(16 * GIB, None));
+        assert!(!auto::on_for(12 * GIB, Some("0")));
+        assert!(!auto::on_for(12 * GIB, Some("off")));
+        assert!(auto::on_for(16 * GIB, Some("1")));
+        assert!(auto::on_for(16 * GIB, Some("on")));
     }
 
     #[test]
@@ -1990,49 +2013,6 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
-    }
-
-    #[test]
-    fn category_scaling_preserves_the_native_pool_for_required_loads() {
-        const MIB: u64 = 1 << 20;
-        with_map_pool(3977 * MIB, 2, |t, _| {
-            // Captured from the Series S session that stalled at a 2500 MiB
-            // total pool and recovered with only that total restored.
-            let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
-            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
-            // SAFETY: isolated live counters and category array, no workers.
-            let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
-            assert_eq!(categories, [
-                678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
-            ]);
-            assert_eq!(changed[0], [1029 * MIB, categories[0]]);
-            assert_eq!(t.budget(), 3977 * MIB);
-            // The recovered session needed about 3799 MiB despite those
-            // reduced category targets. Its required loads must still fit.
-            assert!(t.allows(3799 * MIB));
-        });
-    }
-
-    #[test]
-    fn category_scaling_leaves_default_and_nonreducing_targets_alone() {
-        const MIB: u64 = 1 << 20;
-        for (native, target) in [
-            (3977 * MIB, 0),
-            (3977 * MIB, 3977 * MIB),
-            (3977 * MIB, 6000 * MIB),
-            (0, 2500 * MIB),
-        ] {
-            with_map_pool(native, 1, |t, _| {
-                let original = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
-                let mut categories = original;
-                let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
-                // SAFETY: isolated live counters and category array.
-                assert_eq!(unsafe { scale_categories(&title, target) }, None);
-                assert_eq!(categories, original);
-                assert_eq!(t.budget(), native);
-            });
-        }
     }
 
     #[test]

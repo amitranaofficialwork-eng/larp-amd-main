@@ -210,7 +210,7 @@ pub fn run(
 settings: {}
 options: {}
 {system}",
-            env!("LARP_VERSION"),
+            option_env!("LARP_VERSION").unwrap_or("source"),
             if matches!(console, Console::SeriesS) { "Series S" } else { "Series X" },
             larp_hle::settings::SUMMARY.get().map_or("(none read)", |s| s.as_str()),
             if options.is_empty() { "(none)".to_owned() } else { options.join(" ") },

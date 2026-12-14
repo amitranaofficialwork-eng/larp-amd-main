@@ -928,11 +928,6 @@ mod tests {
         assert_eq!(due[..3], [10, 1010, 2010]);
         assert_eq!(*due.last().unwrap(), 15_010);
     }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
 
     #[test]
     fn only_a_stripped_program_gets_a_key_of_its_own() {
