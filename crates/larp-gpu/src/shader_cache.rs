@@ -27,7 +27,7 @@ use std::sync::{Mutex, OnceLock};
 
 use larp_pipeline::{Cache, Converter};
 use larp_shader::emit::key::Manifest;
-use larp_shader::emit::{HostShader, StaticSampler, Strips, UserData};
+use larp_shader::emit::{DirectConstant, HostShader, StaticSampler, Strips, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -406,6 +406,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// The translation of a console shader container with every table constant
+/// view read through the lists (`larp_shader::emit::translate_with_lists`).
+pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_with_lists(c).map_err(|e| e.to_string());
+    translation(container, "shader-lists.dxil", translate)
+}
+
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
@@ -598,7 +605,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 3 keeps table constant views a shader reads as root SRVs (`direct_constants`).
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -781,6 +789,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, s.direct_constants.len() as u32);
+    for d in &s.direct_constants {
+        for value in [u32::from(d.root_slot), u32::from(d.table_param), d.entry, d.end] {
+            word(&mut out, value);
+        }
+    }
     out
 }
 
@@ -866,6 +880,16 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut direct_constants = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        direct_constants.push(DirectConstant {
+            root_slot: u8::try_from(r.word()?).ok().filter(|&s| larp_shader::emit::is_direct_constant_slot(s))?,
+            table_param: u8::try_from(r.word()?).ok()?,
+            entry: r.word()?,
+            end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
+        });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -881,6 +905,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        direct_constants,
     })
 }
 

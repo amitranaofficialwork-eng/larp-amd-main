@@ -217,6 +217,7 @@ fn translate_words(words: &[u32]) -> HostShader {
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        direct_constants: l.direct_constants,
     }
 }
 

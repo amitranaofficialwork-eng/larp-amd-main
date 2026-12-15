@@ -4,7 +4,7 @@ use std::time::Duration;
 
 #[derive(Debug, PartialEq)]
 enum Step {
-    Slept { spins: u32, duration: Duration },
+    Waited { spins: u32 },
     Copied,
 }
 
@@ -30,12 +30,8 @@ pub(super) fn spin_loop() {
     SPINS.set(SPINS.get().saturating_add(1));
 }
 
-pub(super) fn sleep(duration: Duration) {
-    std::thread::sleep(duration);
-    pause_at(Step::Slept {
-        spins: SPINS.replace(0),
-        duration,
-    });
+pub(super) fn waited() {
+    pause_at(Step::Waited { spins: SPINS.replace(0) });
 }
 
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
@@ -70,14 +66,8 @@ fn contended_reader_retries_until_the_record_is_published() {
         });
 
         let (step, resume) = next();
-        assert_eq!(
-            step,
-            Step::Slept {
-                spins: 32,
-                duration: Duration::from_millis(1)
-            }
-        );
-        // SAFETY: the reader is paused after sleeping. Finish the partial record.
+        assert_eq!(step, Step::Waited { spins: 128 });
+        // SAFETY: the reader is paused after waiting. Finish the partial record.
         unsafe { record.write(first) };
         drop(writer);
         drop(resume);

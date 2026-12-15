@@ -297,6 +297,8 @@ pub(crate) struct Lowered {
     pub constant_reads: Vec<(u8, u32, u32, u32)>,
     /// See [`super::HostShader::slot_views`].
     pub slot_views: Vec<(u8, u32)>,
+    /// See [`super::HostShader::direct_constants`].
+    pub direct_constants: Vec<super::DirectConstant>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -331,9 +333,151 @@ enum Stop {
     /// them: redo with the whole group asked there whether a lane is left ([`Lower::gone`]);
     /// and those behind which lanes may not leave loops on their own ([`Lower::exit`]);
     /// and those of the first where each console wave can answer for itself
-    /// ([`Lower::gone`]).
+    /// branches left out.
     Ask(Vec<usize>, Vec<usize>, Vec<usize>),
+    /// A promoted table constant view was also read in a form the direct root SRV cannot serve: retry without it.
+    DirectClash((u8, u32)),
     Fail(ShaderError),
+}
+
+#[derive(Default)]
+struct Direct {
+    constants: Vec<super::DirectConstant>,
+    words: bool,
+    clash: Option<(u8, u32)>,
+}
+
+impl Direct {
+    fn of(candidates: &[(u8, u32, u32, usize)], words: bool) -> Self {
+        let constants = candidates
+            .iter()
+            .take(super::MAX_DIRECT_SLOTS)
+            .enumerate()
+            .map(|(i, &(table_param, entry, end, _))| super::DirectConstant {
+                root_slot: super::SLOT_DIRECT_BASE + i as u8,
+                table_param,
+                entry,
+                end,
+            })
+            .collect();
+        Direct { constants, words, clash: None }
+    }
+}
+
+fn direct_candidates(parts: &Parts<'_>, scalar: &HashMap<Site, Address>) -> Vec<(u8, u32, u32, usize)> {
+    let mut bad_tables: HashSet<u8> = HashSet::new();
+    let mut bad_places: HashSet<(u8, u32)> = HashSet::new();
+    let mut good: HashMap<(u8, u32), (u32, usize)> = HashMap::new();
+
+    for (&site, a) in scalar {
+        let Some(rp) = parts.native.layout.get(a.param) else { continue };
+        if rp.root != RootType::Table {
+            continue;
+        }
+        let is_dynamic_load = a.dynamic.is_some()
+            || parts.res.waterfall.loads.contains(&site)
+            || !matches!(
+                parts.p.blocks[site.0].insts[site.1].fields,
+                Fields::Smem { soffset: Operand::Scalar { code: NULL, .. }, .. }
+            );
+        if is_dynamic_load {
+            let sampler_only = parts.res.descriptors.iter().all(|d| {
+                !d.source.leaves().into_iter().any(|l| matches!(*l, Source::Loaded { load, .. } if load == site))
+                    || d.role == Role::Sampler
+            });
+            if !sampler_only {
+                bad_tables.insert(rp.slot);
+            }
+        }
+    }
+
+    for d in &parts.res.descriptors {
+        if d.role != Role::Resource {
+            continue;
+        }
+        let Source::Loaded { load, first } = d.source else {
+            for leaf in d.source.leaves() {
+                if let &(Source::Loaded { load, first } | Source::Fetched { load, first }) = leaf
+                    && let Some(a) = scalar.get(&load)
+                    && let Some(rp) = parts.native.layout.get(a.param)
+                    && rp.root == RootType::Table
+                {
+                    let dword = a.offset / 4 + u32::from(first);
+                    bad_places.insert((rp.slot, dword / 8));
+                }
+            }
+            continue;
+        };
+        let Some(a) = scalar.get(&load) else { continue };
+        let Some(rp) = parts.native.layout.get(a.param) else { continue };
+        if rp.root != RootType::Table || a.dynamic.is_some() || parts.res.waterfall.loads.contains(&load) {
+            continue;
+        }
+        let dword = a.offset / 4 + u32::from(first);
+        if !dword.is_multiple_of(8) {
+            continue;
+        }
+        let entry = dword / 8;
+        let inst = &parts.p.blocks[d.site.0].insts[d.site.1];
+        let used = parts
+            .native
+            .used
+            .iter()
+            .filter(|u| u.root == RootType::Table && u.user_data == rp.user_data && u.table_offset_dwords <= dword)
+            .max_by_key(|u| u.table_offset_dwords);
+        let is_cbv = used.is_some_and(|u| u.kind == ResourceType::Cbv);
+        let count = match inst.name().strip_prefix("s_buffer_load_dword") {
+            Some("") => Some(1u32),
+            Some("x2") => Some(2),
+            Some("x4") => Some(4),
+            Some("x8") => Some(8),
+            Some("x16") => Some(16),
+            _ => None,
+        };
+        let (Some(count), Fields::Smem { offset, soffset: Operand::Scalar { code: NULL, .. }, .. }) =
+            (count, &inst.fields)
+        else {
+            if is_cbv {
+                bad_places.insert((rp.slot, entry));
+            }
+            continue;
+        };
+        if !is_cbv || *offset < 0 {
+            bad_places.insert((rp.slot, entry));
+            continue;
+        }
+        let end = (*offset as u32).saturating_add(4 * count);
+        if end == 0 || end > (1 << 16) {
+            bad_places.insert((rp.slot, entry));
+            continue;
+        }
+        let e = good.entry((rp.slot, entry)).or_insert((0, 0));
+        e.0 = e.0.max(end);
+        e.1 += 1;
+    }
+
+    let mut out: Vec<(u8, u32, u32, usize)> = good
+        .into_iter()
+        .filter(|((slot, entry), _)| !bad_tables.contains(slot) && !bad_places.contains(&(*slot, *entry)))
+        .map(|((slot, entry), (end, reads))| (slot, entry, end, reads))
+        .collect();
+    out.sort_by_key(|&(slot, entry, _, reads)| (std::cmp::Reverse(reads), slot, entry));
+    #[cfg(test)]
+    if let Some(((slot, entry), end, reads)) = FORCED_DIRECT.take() {
+        out.retain(|&(s, e, _, _)| (s, e) != (slot, entry));
+        out.insert(0, (slot, entry, end, reads));
+    }
+    out
+}
+
+fn lower_root_dwords(l: &Lowered) -> u32 {
+    let user = l.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
+    let srvs: u32 = l
+        .root_srvs
+        .iter()
+        .map(|&r| if r == super::shader::SLOT_TABLES { 1 } else { 2 })
+        .sum();
+    user + srvs + 2 * (l.root_cbvs.len() + l.root_uavs.len()) as u32
 }
 
 /// DXIL signature element for each hardware color export. The full-width
@@ -788,15 +932,39 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let shared = Shared::of(parts);
     let mut bad = HashMap::new();
     let (mut ask, mut together, mut wavewise) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let scalar: HashMap<Site, Address> = parts.res.scalar.iter().copied().collect();
+    let direct_off = WITH_LISTS.get() || QUAD_MASK.get();
+    let mut candidates = if !direct_off && super::constant_root_srv() {
+        direct_candidates(parts, &scalar)
+    } else {
+        #[cfg(test)]
+        FORCED_DIRECT.take();
+        Vec::new()
+    };
+    let mut keep = candidates.len().min(super::MAX_DIRECT_SLOTS);
+    let mut words = !direct_off && super::root_srv_words();
+    let direct_budget = if parts.native.stage == HwStage::Cs { 56 } else { 30 };
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        match Lower::new(parts, &shared, &bad, &ask, &together, &wavewise).run() {
+        let direct = Direct::of(&candidates[..keep], words);
+        match Lower::new(parts, &shared, &bad, &ask, &together, &wavewise, direct).run() {
+            Ok(l) if (keep > 0 || words) && lower_root_dwords(&l) > direct_budget => {
+                if words {
+                    words = false;
+                } else {
+                    keep -= 1;
+                }
+            }
             Ok(l) if l.mesh_class.is_some() && !super::meshexact::forced() => {
                 meshcounts::settled(parts, &l);
                 return Ok(l);
             }
             Ok(l) => return Ok(l),
+            Err(Stop::DirectClash(place)) => {
+                candidates.retain(|&(s, e, _, _)| (s, e) != place);
+                keep = keep.min(candidates.len());
+            }
             Err(Stop::Retry(v, why)) => {
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
@@ -1336,6 +1504,8 @@ struct Lower<'a> {
     /// Whether this shader explicitly classifies NaN/Inf (`v_cmp*_class_f32/f16`),
     /// requiring exact `0 * anything = 0` legacy multiplication semantics.
     has_class_check: bool,
+    /// Table constant views promoted to direct root SRVs and optional root list words.
+    direct: Direct,
 }
 
 /// The round mode of 16-bit float results (MODE bits 3:2: 0 nearest even, 3 toward zero)
@@ -3372,6 +3542,18 @@ thread_local! {
     static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_quad_mask`].
     static QUAD_MASK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_lists`].
+    static WITH_LISTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    #[cfg(test)]
+    pub(super) static FORCED_DIRECT: std::cell::Cell<Option<((u8, u32), u32, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with every table constant view read through `t<SLOT_TABLES>` (disabling direct root SRVs and `USER_LIST_WORD`).
+pub(super) fn with_lists<R>(f: impl FnOnce() -> R) -> R {
+    let was = WITH_LISTS.replace(true);
+    let r = f();
+    WITH_LISTS.set(was);
+    r
 }
 
 /// Runs `f` with pixel programs lowered as their quad mask variant
@@ -3705,6 +3887,7 @@ impl<'a> Lower<'a> {
         ask: &'a HashSet<usize>,
         together: &'a HashSet<usize>,
         wavewise: &'a HashSet<usize>,
+        direct: Direct,
     ) -> Self {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
@@ -4240,6 +4423,7 @@ impl<'a> Lower<'a> {
             mesh_writes: Vec::new(),
             f16_sites: Default::default(),
             has_class_check,
+            direct,
         }
     }
 
@@ -4929,6 +5113,9 @@ impl<'a> Lower<'a> {
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
                 if let Err(e) = self.inst(b, i) {
+                    if let Some(place) = self.direct.clash.take() {
+                        return Err(Stop::DirectClash(place));
+                    }
                     if self.split_join_needed && matches!(e, Stop::Fail(_)) {
                         return Err(unsupported(0, LANE_MASK));
                     }
@@ -4960,11 +5147,17 @@ impl<'a> Lower<'a> {
             }
             self.tail[b] = Some(self.cur);
             if let Err(e) = self.exit(b) {
+                if let Some(place) = self.direct.clash.take() {
+                    return Err(Stop::DirectClash(place));
+                }
                 if self.split_join_needed && matches!(e, Stop::Fail(_)) {
                     return Err(unsupported(0, LANE_MASK));
                 }
                 return Err(e);
             }
+        }
+        if let Some(place) = self.direct.clash.take() {
+            return Err(Stop::DirectClash(place));
         }
         if self.split_join_needed {
             return Err(unsupported(0, LANE_MASK));
@@ -5012,6 +5205,7 @@ impl<'a> Lower<'a> {
             lds_meetings: self.lds_counts,
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
+            direct_constants: self.direct.constants,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -10011,7 +10205,8 @@ impl<'a> Lower<'a> {
         };
         // A table's constant view: its bytes where they lie
         // ([`Self::table_constants`]).
-        if let Some((h, at)) = self.table_constants(src)? {
+        let fixed_end = constant.map(|base| base.saturating_add(4 * count));
+        if let Some((h, at)) = self.table_constants(src, fixed_end)? {
             self.note_constants(src, constant.map(|base| base.saturating_add(4 * count)));
             if let Some(base) = constant {
                 let mut rows: HashMap<u32, V> = HashMap::new();
@@ -11183,12 +11378,29 @@ impl<'a> Lower<'a> {
     /// bytes, in the raw view of that memory at view-heap slot
     /// [`super::shader::heap_view_slot`]. Otherwise the dword is the heap
     /// slot of a raw view that begins at the constants.
-    fn table_constants(&mut self, src: &Source) -> Result<Option<(V, V)>, Why> {
+    fn table_constants(&mut self, src: &Source, fixed_end: Option<u32>) -> Result<Option<(V, V)>, Why> {
         if !self.through_tables(src, false) {
             return Ok(None);
         }
         if !self.through_tables(src, true) {
             return Err("a constant view chosen between a table's and another descriptor");
+        }
+        if let Source::Loaded { load, .. } = src
+            && !self.x.res.waterfall.loads.contains(load)
+            && let Some((slot, dword)) = self.table_place(src)
+            && dword.is_multiple_of(8)
+            && let Some(d) = self
+                .direct
+                .constants
+                .iter()
+                .find(|d| d.table_param == slot && d.entry == dword / 8)
+                .copied()
+        {
+            if fixed_end.is_some_and(|e| e > 0 && e <= d.end) {
+                return Ok(Some((self.s.root_srv_handle(d.root_slot), self.s.m.i32(0))));
+            }
+            self.direct.clash.get_or_insert((slot, dword / 8));
+            return Err("a table constant view read outside its direct root SRV");
         }
         let (entry, per_lane) = match src {
             Source::Loaded { load, first } => {
@@ -11680,6 +11892,33 @@ impl<'a> Lower<'a> {
         let Operand::Scalar { code, .. } = *base else {
             return Err("a descriptor load");
         };
+        let is_fixed_table = !sampler
+            && root == RootType::Table
+            && a.dynamic.is_none()
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && !self.x.res.waterfall.loads.contains(&load);
+        if is_fixed_table
+            && let Some(rp) = self.x.native.layout.get(a.param)
+            && (a.offset / 4 + u32::from(first)).is_multiple_of(8)
+        {
+            let entry = (a.offset / 4 + u32::from(first)) / 8;
+            if self
+                .direct
+                .constants
+                .iter()
+                .any(|d| d.table_param == rp.slot && d.entry == entry)
+            {
+                self.direct.clash.get_or_insert((rp.slot, entry));
+                return Err("a table constant view read through the heap");
+            }
+            if self.direct.words {
+                return Ok(self.host_word(
+                    RootType::Other(super::shader::USER_LIST_WORD),
+                    rp.slot,
+                    entry,
+                ));
+            }
+        }
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
         let mut addr = self.i32_of(base)?;
@@ -15918,7 +16157,7 @@ impl<'a> Lower<'a> {
             };
             // A table's constant view: its bytes where they lie
             // ([`Self::table_constants`]).
-            let placed = self.table_constants(src)?;
+            let placed = self.table_constants(src, None)?;
             if placed.is_some() {
                 self.note_constants(src, None);
             }

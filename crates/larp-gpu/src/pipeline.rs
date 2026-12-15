@@ -72,6 +72,8 @@ pub(crate) struct Shader {
     unreplaced: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// Translation reading every table constant view through the lists ([`Shader::lists_translated`]).
+    lists: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -178,6 +180,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 unreplaced: OnceLock::new(),
                 quad: OnceLock::new(),
+                lists: OnceLock::new(),
             })
         })
         .clone()
@@ -246,6 +249,22 @@ impl Shader {
         })
     }
 
+    /// Host DXIL for pipeline creation, supporting list-backed fallback translations (`lists`).
+    pub(crate) fn stage_dxil_bytes(&self, quad: bool, fallback: bool, lists: bool) -> Option<Arc<[u8]>> {
+        if !lists {
+            return self.dxil_bytes(quad, fallback);
+        }
+        let t = self.lists_translated()?;
+        if let Some(bytes) = t.dxil.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            return Some(Arc::clone(bytes));
+        }
+        if t.replaced || self.container.is_empty() {
+            return None;
+        }
+        crate::shader_cache::host_shader_with_lists(&self.container)
+            .ok()
+            .map(|host| Arc::from(host.dxil))
+    }
     /// Host DXIL for pipeline creation: held buffer, or reloaded from the shader cache once shed (without re-pinning). `fallback` mirrors `host::translation`'s unreplaced fallback selection.
     pub(crate) fn dxil_bytes(&self, quad: bool, fallback: bool) -> Option<Arc<[u8]>> {
         self.dxil_bytes_with(quad, fallback, &reload_dxil)
@@ -297,8 +316,9 @@ impl Shader {
             &self.translated,
             || {
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
+                let lists = crate::shader_replace::has(&self.hash, self.stage);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                let mut done = translate(&self.container, false, lists, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -446,8 +466,9 @@ impl Shader {
                 return None;
             }
             let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
+            let lists = crate::shader_replace::has(&self.hash, self.stage);
             let zone = larp_tracy::zone!("shader translation (unreplaced fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, false, spill_cell);
+            let done = translate(&self.container, false, lists, spill_cell);
             drop(zone);
             match done {
                 Ok(mut t) => { t.store_dxil(); Some(t) },
@@ -496,7 +517,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                let done = translate(&self.container, true, false, None);
                 drop(zone);
                 match done {
                     Ok(mut t) => { t.store_dxil();
@@ -523,6 +544,41 @@ impl Shader {
                 }
             },
         )
+    }
+
+    /// The translation reading every table constant view through the lists
+    /// (`larp_shader::emit::translate_with_lists`), made on first use when a
+    /// pipeline's direct root SRVs overflow 64 root-signature dwords.
+    #[inline(always)]
+    pub(crate) fn lists_translated(&self) -> Option<&Translated> {
+        if let Some(t) = self.lists.get() {
+            return t.as_ref();
+        }
+        self.lists_translated_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lists_translated_slow(&self) -> Option<&Translated> {
+        timed(&self.lists, || {
+            if self.container.is_empty() {
+                return None;
+            }
+            let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
+            let zone = larp_tracy::zone!("shader translation (lists fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, false, true, spill_cell);
+            drop(zone);
+            match done {
+                Ok(mut t) => {
+                    t.store_dxil();
+                    Some(t)
+                }
+                Err(e) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, error = %e, "shader: no translation through the lists");
+                    None
+                }
+            }
+        })
     }
 }
 
@@ -622,6 +678,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         unreplaced: OnceLock::new(),
         quad: OnceLock::new(),
+        lists: OnceLock::new(),
     }))
 }
 
@@ -647,10 +704,12 @@ fn untranslated(
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
+/// (`larp_shader::emit::translate_quad_masked`), or with `lists` the one
+/// reading every table constant view through the lists.
 fn translate(
     container: &[u8],
     quad_masked: bool,
+    lists: bool,
     builder_spilled: Option<&OnceLock<bool>>,
 ) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
@@ -666,6 +725,8 @@ fn translate(
     }
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
+    } else if lists {
+        crate::shader_cache::host_shader_with_lists(container)?
     } else {
         crate::shader_cache::host_shader(container)?
     };
@@ -1437,7 +1498,7 @@ mod shed_tests {
     use super::*;
     // Ported from DarlingLucia 03ad2d8 (LARP_SHED_DXIL).
     fn host_shader(dxil: Vec<u8>) -> larp_shader::emit::HostShader {
-        larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new() }
+        larp_shader::emit::HostShader { stage: larp_shader::HwStage::Ps, dxil, user_data: Vec::new(), samplers: Vec::new(), static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(), half_accesses: 0, lds_meetings: [0; 2], constant_reads: Vec::new(), slot_views: Vec::new(), direct_constants: Vec::new() }
     }
     fn translated(dxil: Vec<u8>, replaced: bool) -> Translated {
         let mut t = Translated { host: host_shader(dxil), used: Vec::new(), stores: false, stores_by_address: false, stores_images: false, threads: None, replaced, dxil: Mutex::new(None), plan: OnceLock::new() };
@@ -1449,7 +1510,7 @@ mod shed_tests {
         let _ = translated.set(normal);
         let quad_lock = OnceLock::new();
         let _ = quad_lock.set(quad);
-        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock }
+        Shader { stage, hash: "0123456789abcdef".to_owned(), cull: false, container: container.to_vec(), builder_spilled: OnceLock::new(), translated, unreplaced: OnceLock::new(), quad: quad_lock, lists: OnceLock::new() }
     }
     fn rebalance(t: &Translated) {
         if let Some(bytes) = t.dxil.lock().unwrap().take() {

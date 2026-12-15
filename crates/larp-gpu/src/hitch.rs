@@ -127,6 +127,22 @@ pub(crate) fn frame(us: u64, idle: u64) {
     static SAID: AtomicU64 = AtomicU64::new(0);
     let spent = SPENT.each_ref().map(|s| s.each_ref().map(|n| n.swap(0, Relaxed)));
     let stages = STAGE_SPENT.each_ref().map(|s| s.each_ref().map(|n| n.swap(0, Relaxed)));
+    if crate::ride::transfers() {
+        use crate::ride::{Metric::*, add};
+        use crate::submitzones::Place;
+        add(HostFrames, 1);
+        add(QueueIdleUs, idle.min(us));
+        add(PrepUs, spent[What::Prepared as usize][1]);
+        add(PipelineWaitUs, spent[What::Pipeline as usize][1]);
+        for (key, stage) in [
+            (SubmitLockUs, Place::Lock), (BlockedUs, Place::Blocked),
+            (StepsUs, Place::Steps), (PreludeUs, Place::Preludes),
+            (TextureStageUs, Place::TextureSend), (SmallSendUs, Place::SmallSend),
+            (ExecuteUs, Place::Execute),
+        ] {
+            add(key, stages[stage as usize][0]);
+        }
+    }
     let usual = USUAL.load(Relaxed);
     USUAL.store(follow(usual, us), Relaxed);
     if !long(us, usual) || SAID.fetch_add(1, Relaxed) >= MOST {

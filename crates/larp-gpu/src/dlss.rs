@@ -288,10 +288,14 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: at native (`scale >= 1.0`) every line of the output, otherwise
+/// each side to the nearest line of the title's grid ([`GRID`]) that is not
+/// past the output's (#6803).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let scale = f64::from(f32::from_bits(taken() as u32));
+    if scale >= 1.0 {
+        return (width.max(1), height.max(1));
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID

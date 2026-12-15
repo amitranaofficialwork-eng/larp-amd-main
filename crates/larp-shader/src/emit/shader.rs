@@ -262,6 +262,25 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// without one gets in its variant (`super::quad_mask_ps`).
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
+/// Root SRV base for table constant views read at fixed offsets directly
+/// (`t<SLOT_DIRECT_BASE + k>` in [`ROOT_CBV_SPACE`]).
+pub const SLOT_DIRECT_BASE: u8 = 128;
+/// At most this many table constant views read directly through root SRVs of
+/// their own in one stage (`SLOT_DIRECT_BASE..SLOT_DIRECT_BASE + 16`).
+pub const MAX_DIRECT_SLOTS: usize = 16;
+
+/// Whether `slot` is one of the root SRV slots reserved for promoted table
+/// constant views (`SLOT_DIRECT_BASE..SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS`).
+pub fn is_direct_constant_slot(slot: u8) -> bool {
+    slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS as u8
+}
+
+/// `RootType::Other` code of a user-data dword the host computes
+/// (`LARP_ROOT_SRV=2`): the view-list word of descriptor table `slot` at
+/// entry `dword`, avoiding a `t<SLOT_TABLES>` scalar load when the table entry
+/// is fixed in the shader.
+pub const USER_LIST_WORD: u32 = 0x10d;
+
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
 /// every other user-data read of a graphics stage adds it to its row
 /// (`lower.rs` `user_at`, `user_zero_wanted`), so the

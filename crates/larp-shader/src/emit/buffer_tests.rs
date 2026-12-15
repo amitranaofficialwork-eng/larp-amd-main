@@ -265,6 +265,7 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            direct_constants: l.direct_constants,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -1438,6 +1439,7 @@ pub(super) mod gpu {
             lds_meetings: l.lds_meetings,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
+            direct_constants: l.direct_constants,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -1638,5 +1640,176 @@ pub(super) mod gpu {
             );
         }
         assert!(ran > 0, "expected at least one D3D12 backend (hardware or WARP)");
+    }
+
+    /// SMEM `op s[dst..], s[base:base+1], offset` with SGPR `soffset` (125: none).
+    const fn smem(op: u8, dst: u8, base: u8, offset: u32, soffset: u8) -> [u32; 2] {
+        [0x3D << 26 | (op as u32) << 18 | (dst as u32) << 6 | (base as u32 >> 1), (soffset as u32) << 25 | (offset & 0x1F_FFFF)]
+    }
+    const S_LOAD_DWORDX4_SMEM: u8 = 0x02;
+    const S_BUFFER_LOAD_DWORD_SMEM: u8 = 0x08;
+    const S_BUFFER_LOAD_DWORDX4_SMEM: u8 = 0x0A;
+    const NO_SOFFSET: u8 = 125;
+
+    fn constants_cs(body: &[u32]) -> (HostShader, usize) {
+        let shader = build_cs_full(body, false, [1, 1, 1], false, false, Some((8, ResourceType::Cbv)), |_| {});
+        (shader, super::super::shader::HEAP_HANDLES.with(|h| h.take()).len())
+    }
+
+    fn root_dwords(s: &HostShader) -> u32 {
+        let srvs: u32 = s.root_srvs.iter().map(|&r| if r == super::super::SLOT_TABLES { 1 } else { 2 }).sum();
+        s.user_data_dwords() + srvs + 2 * (s.root_cbvs.len() + s.root_uavs.len()) as u32
+    }
+
+    #[test]
+    fn a_constant_view_read_at_fixed_offsets_is_a_root_srv_of_its_own() {
+        use super::super::{DirectConstant, SLOT_DIRECT_BASE};
+        let mut body = smem(S_LOAD_DWORDX4_SMEM, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4_SMEM, 16, 12, 16, NO_SOFFSET));
+        body.push(vop1(0x001, 0, sgpr(17)));
+        let (shader, handles) = constants_cs(&body);
+        assert_eq!(
+            shader.direct_constants,
+            [DirectConstant { root_slot: SLOT_DIRECT_BASE, table_param: 1, entry: 1, end: 32 }]
+        );
+        assert!(shader.root_srvs.contains(&SLOT_DIRECT_BASE), "{:?}", shader.root_srvs);
+        assert_eq!(handles, 1, "the stored-to view's heap handle alone");
+        let (lists, handles) = lower::with_lists(|| constants_cs(&body));
+        assert!(lists.direct_constants.is_empty() && !lists.root_srvs.contains(&SLOT_DIRECT_BASE));
+        assert_eq!(handles, 2);
+        let (quad, handles) = lower::with_quad_mask(|| constants_cs(&body));
+        assert!(quad.direct_constants.is_empty() && !quad.root_srvs.contains(&SLOT_DIRECT_BASE));
+        assert_eq!(handles, 2);
+    }
+
+    #[test]
+    fn a_constant_view_read_otherwise_stays_in_the_lists() {
+        let load = smem(S_LOAD_DWORDX4_SMEM, 12, 4, 32, NO_SOFFSET);
+        let computed = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4_SMEM, 16, 12, 0, 0), &[vop1(0x001, 0, sgpr(17))]].concat();
+        let as_buffer = [&load[..], &smem(S_BUFFER_LOAD_DWORDX4_SMEM, 16, 12, 16, NO_SOFFSET), &mubuf(0x0C, 0, 0, 12, false, 0)].concat();
+        let picked = [
+            &load[..],
+            &smem(S_BUFFER_LOAD_DWORDX4_SMEM, 16, 12, 16, NO_SOFFSET),
+            &[0x8000_0000 | 0x1E << 23 | 7 << 16 | 133 << 8],
+            &smem(S_LOAD_DWORDX4_SMEM, 20, 4, 0, 7),
+            &smem(S_BUFFER_LOAD_DWORD_SMEM, 24, 20, 0, NO_SOFFSET),
+            &[vop1(0x001, 0, sgpr(24))],
+        ]
+        .concat();
+        for (what, body) in [("computed", computed), ("as a buffer", as_buffer), ("picked", picked)] {
+            let (shader, handles) = constants_cs(&body);
+            assert!(shader.direct_constants.is_empty(), "{what}: {:?}", shader.direct_constants);
+            assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)), "{what}");
+            assert!(handles >= 2, "{what}: the view's heap handle too");
+        }
+    }
+
+    struct ResetWords(Option<bool>);
+    impl Drop for ResetWords {
+        fn drop(&mut self) {
+            crate::emit::set_test_root_srv_words(self.0);
+        }
+    }
+
+    fn with_words<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        let _reset = ResetWords(crate::emit::set_test_root_srv_words(Some(on)));
+        f()
+    }
+
+    #[test]
+    fn list_word_at_a_fixed_place_is_a_root_constant_with_root_srv_2() {
+        use super::super::{SLOT_TABLES, USER_LIST_WORD};
+        let word = |s: &HostShader| s.user_data.iter().filter(|u| u.root == RootType::Other(USER_LIST_WORD)).map(|u| (u.slot, u.dword)).collect::<Vec<_>>();
+        let build = || build_cs_full(&[], false, [1, 1, 1], false, false, None, |_| {});
+        let off = with_words(false, build);
+        assert!(word(&off).is_empty(), "{:?}", off.user_data);
+        assert!(off.root_srvs.contains(&SLOT_TABLES));
+        let on = with_words(true, build);
+        let w = word(&on);
+        assert_eq!(w.len(), 1, "{:?}", on.user_data);
+        assert_eq!(w[0].1, 0, "entry 0 of its table");
+        assert!(!on.root_srvs.contains(&SLOT_TABLES), "{:?}", on.root_srvs);
+    }
+
+    #[test]
+    fn list_word_at_a_computed_place_stays_in_the_lists_with_root_srv_2() {
+        use super::super::{SLOT_TABLES, USER_LIST_WORD};
+        with_words(true, || {
+            let picked = [&[0x8000_0000u32 | 0x1E << 23 | 7 << 16 | 133 << 8][..], &smem(S_LOAD_DWORDX4_SMEM, 20, 4, 0, 7), &smem(S_BUFFER_LOAD_DWORD_SMEM, 24, 20, 0, NO_SOFFSET), &[vop1(0x001, 0, sgpr(24))]].concat();
+            let s = build_cs_full(&picked, false, [1, 1, 1], false, false, None, |_| {});
+            assert!(s.root_srvs.contains(&SLOT_TABLES), "{:?}", s.root_srvs);
+            assert!(s.user_data.iter().filter(|u| u.root == RootType::Other(USER_LIST_WORD)).count() <= 1);
+        })
+    }
+
+    #[test]
+    fn a_root_srv_view_found_read_otherwise_goes_back_to_the_lists() {
+        let mut body = smem(S_LOAD_DWORDX4_SMEM, 12, 4, 32, NO_SOFFSET).to_vec();
+        body.extend(smem(S_BUFFER_LOAD_DWORDX4_SMEM, 16, 12, 16, NO_SOFFSET));
+        body.extend(mubuf(0x0C, 0, 0, 12, false, 0));
+        lower::FORCED_DIRECT.set(Some(((1, 1), 32, 1)));
+        let (shader, handles) = constants_cs(&body);
+        assert_eq!(lower::FORCED_DIRECT.take(), None, "taken");
+        assert!(shader.direct_constants.is_empty(), "{:?}", shader.direct_constants);
+        assert!(!shader.root_srvs.iter().any(|&s| super::super::is_direct_constant_slot(s)));
+        assert!(handles >= 2);
+    }
+
+    #[test]
+    fn root_srvs_of_constant_views_keep_within_the_stages_budget() {
+        let mut views = Vec::new();
+        for entry in 1..=16u32 {
+            views.extend(smem(S_LOAD_DWORDX4_SMEM, 16, 4, 32 * entry, NO_SOFFSET));
+            for k in 0..entry.saturating_sub(13).max(1) {
+                views.extend(smem(S_BUFFER_LOAD_DWORD_SMEM, 20 + k as u8, 16, 4 * k, NO_SOFFSET));
+            }
+        }
+        let extra = (0..16u32).map(|k| ((k + 1) * 8, ResourceType::Cbv)).collect::<Vec<_>>();
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend(views);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let base_used = UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 };
+        let mut native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 28,
+            layout: vec![
+                RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+            ],
+            used: {
+                let mut u = vec![base_used];
+                for &(off, kind) in &extra {
+                    u.push(UsedResource { table_offset_dwords: off, kind, ..base_used });
+                }
+                u
+            },
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 5 << 1,
+                threads: [1, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let l = lower::lower(&lower::Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0,
+        }).expect("lower");
+        assert_eq!(l.direct_constants.len(), 16, "{:?}", l.direct_constants);
+        let order = l.direct_constants.iter().map(|d| (d.root_slot, d.entry)).collect::<Vec<_>>();
+        let want: Vec<(u8, u32)> = [16, 15].into_iter().chain(1..=14).enumerate().map(|(k, e)| (super::super::SLOT_DIRECT_BASE + k as u8, e)).collect();
+        assert_eq!(order, want);
+        let cs_shader = HostShader {
+            stage: HwStage::Cs, dxil: l.dxil, user_data: l.user_data, static_samplers: Vec::new(), samplers: l.samplers,
+            root_cbvs: l.root_cbvs, root_srvs: l.root_srvs, root_uavs: l.root_uavs, root_indexed_views: res.root_indexed_views.clone(),
+            half_views: l.half_views, half_accesses: l.half_accesses, lds_meetings: l.lds_meetings, constant_reads: l.constant_reads, slot_views: l.slot_views,
+            direct_constants: l.direct_constants,
+        };
+        assert!(root_dwords(&cs_shader) <= 56, "{} dwords", root_dwords(&cs_shader));
     }
 }

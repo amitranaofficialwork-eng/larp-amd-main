@@ -10492,6 +10492,11 @@ mod tests {
     }
 }
 
+// Offline experiments live outside src/ so they cannot invalidate game caches.
+#[cfg(test)]
+#[path = "../../../experiments/rdna2.rs"]
+mod rdna2;
+
 #[cfg(test)]
 mod pr3145_tests {
     use super::*;
@@ -12455,6 +12460,453 @@ mod pr3145_tests {
             59,
             &[handle, k0],
         );
+        let count = m.extract(entry, cbuf, 0);
+        let pre = m.new_block();
+        let hdr = m.new_block();
+        let latch = m.new_block();
+        let found = m.new_block();
+        let miss = m.new_block();
+        let join = m.new_block();
+
+        m.terminate(entry, Term::Br(pre));
+        m.terminate(pre, Term::Br(hdr));
+
+        let k_phi = m.phi(hdr, i32t);
+        let i_phi = m.phi(hdr, i32t);
+        let idx = m.bin(hdr, Bin::Add, i_phi, base);
+        let off_mul = m.bin(hdr, Bin::Mul, idx, k176);
+        let byte_off = m.bin(hdr, Bin::Add, off_mul, k64);
+        let raw = m.emit_dx_op(
+            hdr,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res_ty,
+            139,
+            &[handle, byte_off, undef32, k3_i8, k4],
+        );
+        let fs = m.extract(hdr, raw, 0);
+        let start = m.cast(hdr, Cast::Bitcast, fs, i32t);
+        let fl = m.extract(hdr, raw, 1);
+        let len = m.cast(hdr, Cast::Bitcast, fl, i32t);
+        let end = m.bin(hdr, Bin::Add, start, len);
+        let c1 = m.cmp(hdr, pred::IULE, start, tid);
+        let c2 = m.cmp(hdr, pred::IUGT, end, tid);
+        let hit = m.bin(hdr, Bin::And, c1, c2);
+        m.terminate(hdr, Term::CondBr(hit, found, latch));
+
+        let next_i = m.bin(latch, Bin::Add, i_phi, k1);
+        let dc = m.cmp(latch, pred::IUGE, next_i, count);
+        let next_k = m.bin(latch, Bin::Add, k_phi, k1);
+        let dl = m.cmp(latch, pred::IUGE, next_k, k4096);
+        let exit = m.bin(latch, Bin::Or, dc, dl);
+        m.terminate(latch, Term::CondBr(exit, miss, hdr));
+
+        m.terminate(found, Term::Br(join));
+        m.terminate(miss, Term::Br(join));
+        let res = m.phi(join, i32t);
+        m.set_phi(k_phi, vec![(k0, pre), (next_k, latch)]);
+        m.set_phi(i_phi, vec![(k0, pre), (next_i, latch)]);
+        m.set_phi(res, vec![(idx, found), (kneg1, miss)]);
+        m.call(join, writes, vec![res, k0]);
+        m.terminate(join, Term::Ret);
+
+        m.optimise(ALL);
+        assert!(
+            m.funcs.iter().any(|f| f.name == "dx.op.waveActiveBallot"),
+            "expected cooperative interval scan rewrite to introduce waveActiveBallot"
+        );
+    }
+
+    #[test]
+    fn invariant_wave_waterfall_loop_collapses() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let i64t = m.int(64);
+        let f32t = m.float();
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k32 = m.k(i64t, 64, 32);
+        let k256 = m.i32(256);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let res_ty = m.named_struct("dx.types.ResRet.f32", vec![f32t, f32t, f32t, f32t, i32t]);
+        let coord = m.emit_dx_op(entry, "loadInput.f32", Attr::ReadNone, f32t, 4, &[k0, k0]);
+        let d0 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k1, k0]);
+        let d1 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k1, k1]);
+        let d2 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k1]);
+        let d3 = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k0]);
+        let srv = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadOnly,
+            h_ty,
+            218,
+            &[k0, k0, bfalse, bfalse],
+        );
+        let smp = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadOnly,
+            h_ty,
+            218,
+            &[k1, btrue, bfalse, bfalse],
+        );
+        let z0 = m.cast(entry, Cast::ZExt, d0, i64t);
+        let z1 = m.cast(entry, Cast::ZExt, d1, i64t);
+        let s1 = m.bin(entry, Bin::Shl, z1, k32);
+        let p0 = m.bin(entry, Bin::Or, z0, s1);
+        let z2 = m.cast(entry, Cast::ZExt, d2, i64t);
+        let z3 = m.cast(entry, Cast::ZExt, d3, i64t);
+        let s3 = m.bin(entry, Bin::Shl, z3, k32);
+        let p1 = m.bin(entry, Bin::Or, z2, s3);
+
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        let i_phi = m.phi(hdr, i32t);
+        let acc0 = m.phi(hdr, i32t);
+        let acc1 = m.phi(hdr, i32t);
+        let r0 = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d0]);
+        let r1 = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d1]);
+        let r2 = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d2]);
+        let r3 = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[d3]);
+        let rz0 = m.cast(hdr, Cast::ZExt, r0, i64t);
+        let rz1 = m.cast(hdr, Cast::ZExt, r1, i64t);
+        let rs1 = m.bin(hdr, Bin::Shl, rz1, k32);
+        let rp0 = m.bin(hdr, Bin::Or, rz0, rs1);
+        let eq0 = m.cmp(hdr, pred::EQ, rp0, p0);
+        let rz2 = m.cast(hdr, Cast::ZExt, r2, i64t);
+        let rz3 = m.cast(hdr, Cast::ZExt, r3, i64t);
+        let rs3 = m.bin(hdr, Bin::Shl, rz3, k32);
+        let rp1 = m.bin(hdr, Bin::Or, rz2, rs3);
+        let eq1 = m.cmp(hdr, pred::EQ, rp1, p1);
+        let mcond = m.bin(hdr, Bin::And, eq0, eq1);
+        let samp = m.emit_dx_op(
+            hdr,
+            "sampleLevel.f32",
+            Attr::ReadOnly,
+            res_ty,
+            62,
+            &[srv, smp, coord, coord, coord, coord, k0, k0, k0, coord],
+        );
+        let ex0 = m.extract(hdr, samp, 0);
+        let ex1 = m.extract(hdr, samp, 1);
+        let b0 = m.cast(hdr, Cast::Bitcast, ex0, i32t);
+        let b1 = m.cast(hdr, Cast::Bitcast, ex1, i32t);
+        let upd0 = m.select(hdr, mcond, b0, acc0);
+        let upd1 = m.select(hdr, mcond, b1, acc1);
+        let neg1 = m.bin(hdr, Bin::Xor, eq1, btrue);
+        let nomatch = m.select(hdr, eq0, neg1, btrue);
+        let i_next = m.bin(hdr, Bin::Add, i_phi, k1);
+        let bound = m.cmp(hdr, pred::IULT, i_next, k256);
+        let cont = m.bin(hdr, Bin::And, nomatch, bound);
+        m.terminate(hdr, Term::CondBr(cont, hdr, exit));
+        m.set_phi(i_phi, vec![(k0, entry), (i_next, hdr)]);
+        m.set_phi(acc0, vec![(k0, entry), (upd0, hdr)]);
+        m.set_phi(acc1, vec![(k1, entry), (upd1, hdr)]);
+
+        let sum = m.bin(exit, Bin::Add, upd0, upd1);
+        let _w = m.call(exit, writes, vec![sum, k0]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        let reached = m.reached();
+        assert!(!reached[hdr], "waterfall loop header should be bypassed");
+        let has_rlf = (0..m.blocks.len())
+            .filter(|&b| reached[b])
+            .flat_map(|b| m.blocks[b].body.iter().copied())
+            .any(|id| m.wave_rlf_arg(V::Inst(id)).is_some());
+        assert!(!has_rlf, "collapsed waterfall should leave no waveReadLaneFirst");
+    }
+
+    #[test]
+    fn empty_wave_waterfall_spinloop_collapses() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4096 = m.i32(4096);
+        let idx = m.emit_dx_op(entry, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k0]);
+        let hdr = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        let i_phi = m.phi(hdr, i32t);
+        let rlf = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[idx]);
+        let eq = m.cmp(hdr, pred::EQ, rlf, idx);
+        let i_next = m.bin(hdr, Bin::Add, i_phi, k1);
+        let bound = m.cmp(hdr, pred::IUGE, i_next, k4096);
+        let exit_cond = m.bin(hdr, Bin::Or, eq, bound);
+        m.terminate(hdr, Term::CondBr(exit_cond, exit, hdr));
+        m.set_phi(i_phi, vec![(k0, entry), (i_next, hdr)]);
+
+        let _w = m.call(exit, writes, vec![idx, k0]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+        let reached = m.reached();
+        assert!(!reached[hdr], "empty waterfall spinloop should collapse");
+    }
+
+    #[test]
+    fn folds_add_sub_shift_mask_bfrev_float_ops_and_uniform_heap_nu() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let f32t = m.float();
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let r_ty = m.named_struct("dx.types.ResRet.i32", vec![i32t, i32t, i32t, i32t, i32t]);
+        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k4 = m.i32(4);
+        let k8 = m.i32(8);
+        let k16 = m.i32(16);
+        let k255 = m.i32(255);
+        let k65535 = m.i32(65535);
+        let k17336 = m.i32(17336);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+
+        let tid = m.emit_dx_op(
+            entry,
+            "threadId.i32",
+            Attr::ReadNone,
+            i32t,
+            93,
+            &[k0],
+        );
+        // (tid + 17336) - 17336 -> tid
+        let add_k = m.bin(entry, Bin::Add, tid, k17336);
+        let cancel_k = m.bin(entry, Bin::Sub, add_k, k17336);
+        // zext(tid < 10) + (tid & 255) <= 256 -> ((x << 16) >> 16) -> x
+        let cmp = m.cmp(entry, pred::IULT, cancel_k, k8);
+        let z = m.cast(entry, Cast::ZExt, cmp, i32t);
+        let lo = m.bin(entry, Bin::And, cancel_k, k255);
+        let sum_bounded = m.bin(entry, Bin::Add, z, lo);
+        let shl16 = m.bin(entry, Bin::Shl, sum_bounded, k16);
+        let lshr16 = m.bin(entry, Bin::LShr, shl16, k16);
+        // ((tid << 16) >> 16) & 65535 -> tid & 65535
+        let shl_u = m.bin(entry, Bin::Shl, tid, k16);
+        let lshr_u = m.bin(entry, Bin::LShr, shl_u, k16);
+        let masked = m.bin(entry, Bin::And, lshr_u, k65535);
+        // Bfrev(1) -> 0x80000000
+        let bfrev = m.emit_dx_op(entry, "unary.i32", Attr::ReadNone, i32t, 30, &[k1]);
+
+        // FMax / FMin / FMad
+        let f1 = m.f32(1.0f32.to_bits());
+        let f2 = m.f32(2.0f32.to_bits());
+        let f3 = m.f32(3.0f32.to_bits());
+        let fmax_const = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 35, &[f1, f2]);
+        let fmad_const =
+            m.emit_dx_op(entry, "tertiary.f32", Attr::ReadNone, f32t, 46, &[f2, f3, fmax_const]);
+        let f_in = m.cast(entry, Cast::SiToFp, tid, f32t);
+        let fmax1 = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 35, &[f_in, f1]);
+        let fmax2 = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 35, &[fmax1, f2]);
+        let fmin1 = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 36, &[fmax2, fmad_const]);
+        let fmin2 = m.emit_dx_op(entry, "binary.f32", Attr::ReadNone, f32t, 36, &[fmin1, fmad_const]);
+        let f_bits = m.cast(entry, Cast::Bitcast, fmin2, i32t);
+
+        // Uniform heap handle with nonUniformIndex = true -> cleared to false
+        let cbuf_h = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            h_ty,
+            218,
+            &[k0, bfalse, bfalse],
+        );
+        let cb_load = m.emit_dx_op(
+            entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            cbuf_ty,
+            59,
+            &[cbuf_h, k0],
+        );
+        let cb_w = m.extract(entry, cb_load, 0);
+        let cb_idx = m.bin(entry, Bin::Add, cb_w, k4);
+        let nu_h = m.emit_dx_op(
+            entry,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            h_ty,
+            218,
+            &[cb_idx, bfalse, btrue],
+        );
+        let ann = m.emit_dx_op(
+            entry,
+            "annotateHandle",
+            Attr::ReadNone,
+            h_ty,
+            216,
+            &[nu_h, k0],
+        );
+        let mask1 = m.i8(1);
+        let buf = m.emit_dx_op(
+            entry,
+            "rawBufferLoad.i32",
+            Attr::ReadOnly,
+            r_ty,
+            139,
+            &[ann, lshr16, k0, mask1, k4],
+        );
+        let bw = m.extract(entry, buf, 0);
+
+        let a1 = m.bin(entry, Bin::Add, bw, masked);
+        let a2 = m.bin(entry, Bin::Add, a1, bfrev);
+        let a3 = m.bin(entry, Bin::Add, a2, f_bits);
+        let _w = m.call(entry, writes, vec![a3, k0]);
+        m.terminate(entry, Term::Ret);
+        let _ = i1t;
+
+        m.optimise(ALL);
+
+        let mut heap_calls = 0usize;
+        let mut heap_nu_true = 0usize;
+        let mut shl_count = 0usize;
+        let mut lshr_count = 0usize;
+        let mut bfrev_count = 0usize;
+        let mut fmax_count = 0usize;
+        let mut fmin_count = 0usize;
+        let mut fmad_count = 0usize;
+        let mut has_80000000 = false;
+        let mut has_17336 = false;
+        for &id in &m.blocks[entry].body {
+            match &m.insts[id as usize].op {
+                Op::Bin(Bin::Shl, _, _) => shl_count += 1,
+                Op::Bin(Bin::LShr, _, _) => lshr_count += 1,
+                Op::Bin(Bin::Add, _, k) | Op::Bin(Bin::Sub, _, k) => {
+                    if m.int_k(*k) == Some((32, 0x8000_0000)) {
+                        has_80000000 = true;
+                    }
+                    if m.int_k(*k) == Some((32, 17336)) {
+                        has_17336 = true;
+                    }
+                }
+                Op::Call(f, args) => match m.funcs[*f as usize].name.as_str() {
+                    "dx.op.createHandleFromHeap" => {
+                        heap_calls += 1;
+                        if args.get(3).is_some_and(|&nu| m.int_k(nu) == Some((1, 1))) {
+                            heap_nu_true += 1;
+                        }
+                    }
+                    "dx.op.unary.i32" => bfrev_count += 1,
+                    "dx.op.binary.f32" => {
+                        if m.int_k(args[0]) == Some((32, 35)) {
+                            fmax_count += 1;
+                        } else if m.int_k(args[0]) == Some((32, 36)) {
+                            fmin_count += 1;
+                        }
+                    }
+                    "dx.op.tertiary.f32" => fmad_count += 1,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        assert!(!has_17336, "17336 add/sub pair should cancel");
+        assert_eq!(shl_count, 0, "both shl(16) should fold away");
+        assert_eq!(lshr_count, 0, "both lshr(16) should fold away");
+        assert_eq!(bfrev_count, 0, "Bfrev(1) should constant fold");
+        assert!(has_80000000, "folded Bfrev(1) constant 0x80000000 should be used");
+        assert_eq!(fmax_count, 1, "nested FMax should collapse to one");
+        assert_eq!(fmin_count, 1, "redundant FMin should collapse to one");
+        assert_eq!(fmad_count, 0, "constant FMad should fold");
+        assert!(heap_calls >= 1);
+        assert_eq!(heap_nu_true, 0, "wave-uniform heap handle should clear nonUniformIndex");
+    }
+
+    #[test]
+    fn folds_urem_pow2_add_low_mask_umin_cmp0_and_bool_selects() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let kneg1 = m.k(i32t, 32, u64::from(u32::MAX));
+        let kneg32 = m.k(i32t, 32, u64::from((-32i32) as u32));
+        let k32 = m.i32(32);
+        let k4096 = m.i32(4096);
+        let bfalse = m.bool(false);
+        let btrue = m.bool(true);
+
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let lane = m.emit_dx_op(entry, "waveGetLaneIndex", Attr::ReadNone, i32t, 111, &[]);
+        // ((tid & -32) + (lane & 31)) % 32 -> (lane & 31)
+        let aligned = m.bin(entry, Bin::And, tid, kneg32);
+        let k31 = m.k(i32t, 32, 31);
+        let lane_bound = m.bin(entry, Bin::And, lane, k31);
+        let sum = m.bin(entry, Bin::Add, aligned, lane_bound);
+        let urem = m.bin(entry, Bin::URem, sum, k32);
+
+        // cmp ne (UMin(tid, 4096)), 0 inside known != 0 branch -> folds
+        let not_zero = m.cmp(entry, pred::EQ, tid, k0);
+        let nz_blk = m.new_block();
+        let join = m.new_block();
+        m.terminate(entry, Term::CondBr(not_zero, join, nz_blk));
+
+        let umin_z = m.emit_dx_op(nz_blk, "binary.i32", Attr::ReadNone, i32t, 40, &[tid, k4096]);
+        let cmp_umin = m.cmp(nz_blk, pred::NE, umin_z, k0);
+        // select(c, -1, 0) == -1 -> c, plus select(c, false, true), select(c, true, x), select(c, x, false)
+        let extra_c = m.cmp(nz_blk, pred::IULT, tid, k32);
+        let neg_or_zero = m.select(nz_blk, cmp_umin, kneg1, k0);
+        let is_neg = m.cmp(nz_blk, pred::EQ, neg_or_zero, kneg1);
+        let inv = m.select(nz_blk, is_neg, bfalse, btrue);
+        let or_x = m.select(nz_blk, inv, btrue, extra_c);
+        let and_x = m.select(nz_blk, or_x, extra_c, bfalse);
+        let sel_z = m.cast(nz_blk, Cast::ZExt, and_x, i32t);
+        m.terminate(nz_blk, Term::Br(join));
+
+        let phi_b = m.phi(join, i1t);
+        m.set_phi(phi_b, vec![(btrue, entry), (and_x, nz_blk)]);
+        let phi_res = m.phi(join, i32t);
+        m.set_phi(phi_res, vec![(k0, entry), (sel_z, nz_blk)]);
+        let out = m.bin(join, Bin::Add, urem, phi_res);
+        let _w = m.call(join, writes, vec![out, k0]);
+        m.terminate(join, Term::Ret);
+
+        m.optimise(ALL);
+
+        let reached = m.reached();
+        for (bi, blk) in m.blocks.iter().enumerate() {
+            if !reached[bi] {
+                continue;
+            }
+            for &id in &blk.body {
+                assert!(
+                    !matches!(m.insts[id as usize].op, Op::Bin(Bin::URem, _, _)),
+                    "URem pow2 should lower to And"
+                );
+                if matches!(m.insts[id as usize].op, Op::Select(..)) {
+                    panic!("i1 selects and cmp_umin select should all simplify away");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn folds_pow2_udiv_xor_select_unary_bits_and_wave32_ballot() {
         let before = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
         let result = std::panic::catch_unwind(|| {

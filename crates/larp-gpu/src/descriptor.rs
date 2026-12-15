@@ -1474,12 +1474,12 @@ fn wait_for_writer(stripe: &std::sync::atomic::AtomicU64, observed: u64) {
 #[inline]
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{read_words, spin_loop};
     #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
-    use std::sync::atomic::{Ordering, fence};
+    use std::hint::spin_loop;
+    use std::sync::atomic::Ordering;
     let stripe = stripe(handle);
-    let mut spins_left = 32u32;
+    const SPINS: u32 = 128;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     let mut spins = 0;
@@ -1502,22 +1502,29 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 }
                 return words;
             }
-        } else if spins >= 32 {
-            wait_for_writer(stripe, before);
-            spins = 0;
         }
-        spins += 1;
         #[cfg(feature = "diagnostics")]
         {
             again = true;
         }
-        // A preempted lower-priority writer needs a runnable CPU to finish.
-        // Yielding only to other runnable peers can keep all cores busy.
-        if spins_left > 0 {
-            spins_left -= 1;
+        if spins < SPINS {
+            spins += 1;
             spin_loop();
+            if spins == SPINS / 2 {
+                std::thread::yield_now();
+            }
         } else {
-            sleep(std::time::Duration::from_millis(1));
+            // Park only against an observed active writer. On a wake (or
+            // a failed registration) retry immediately, without a second
+            // 1 ms sleep. A racing completed write needs no wake-up.
+            if before & STRIPE_WRITERS != 0 {
+                wait_for_writer(stripe, before);
+                #[cfg(test)]
+                read_tests::waited();
+            } else {
+                std::thread::yield_now();
+            }
+            spins = 0;
         }
     }
 }

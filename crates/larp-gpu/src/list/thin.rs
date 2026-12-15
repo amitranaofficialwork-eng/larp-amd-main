@@ -516,9 +516,13 @@ impl Recording {
     /// has taken it.
     fn wait(self: &Arc<Self>, whole: bool) {
         let target = self.handed.load(Acquire);
+        let done = || if whole { self.done() } else { self.translated.load(Acquire) >= target };
+        if done() {
+            return;
+        }
+        let _demand = (priority_mode() == PriorityMode::Demand).then(DemandGuard::enter);
         loop {
-            let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
-            if finished {
+            if done() {
                 return;
             }
             if self.claim() {
@@ -526,8 +530,7 @@ impl Recording {
                 continue;
             }
             let inner = held(&self.inner);
-            let finished = if whole { self.done() } else { self.translated.load(Acquire) >= target };
-            if finished {
+            if done() {
                 return;
             }
             self.waiters.fetch_add(1, AcqRel);
@@ -606,7 +609,12 @@ impl Recording {
                         return;
                     };
                     if inner.back == 0 {
+                        // scheduled stays set until this worker drains the queue.
+                        // Producers may append, but no second worker can claim it.
+                        drop(inner);
                         let b = back_list(self.kind) as usize;
+                        inner = held(&self.inner);
+                        debug_assert_eq!(inner.back, 0);
                         inner.back = b;
                         self.back_ptr.store(b, Release);
                     }
@@ -617,6 +625,7 @@ impl Recording {
             if wake_done {
                 self.moved.notify_all();
             }
+            sync_demand_priority();
             // (A global table is read under [`reading`], at each draw.)
             let (_calls, closed) = translate(back, &chunk, &self.abandoned);
             prev = Some((chunk, closed));
@@ -663,6 +672,65 @@ fn back_list(kind: u32) -> This {
 thread_local! {
     /// This thread is one of ours that translates.
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Cached Win32 thread priority for [`PriorityMode::Demand`] (`0` = normal).
+    static CUR_PRIORITY: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+static DEMAND_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct DemandGuard;
+
+impl DemandGuard {
+    fn enter() -> Self {
+        DEMAND_WAITERS.fetch_add(1, std::sync::atomic::Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for DemandGuard {
+    fn drop(&mut self) {
+        DEMAND_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PriorityMode {
+    Normal,
+    Demand,
+    Above,
+    Highest,
+}
+
+fn priority_mode() -> PriorityMode {
+    static MODE: std::sync::OnceLock<PriorityMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "normal" | "OFF" | "NORMAL") => PriorityMode::Normal,
+        Some("demand" | "DEMAND") => PriorityMode::Demand,
+        Some("2" | "highest" | "HIGHEST") => PriorityMode::Highest,
+        Some("1" | "above" | "ABOVE") | _ => PriorityMode::Above,
+    })
+}
+
+fn set_current_thread_priority(level: i32) {
+    // SAFETY: a plain call on this thread of ours.
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(level));
+    }
+}
+
+/// In [`PriorityMode::Demand`], run translators at normal priority while
+/// ahead of submissions so title job workers are not preempted on 6C/12T CPUs,
+/// stepping up to `ABOVE_NORMAL` only while a caller blocks in [`Recording::wait`].
+fn sync_demand_priority() {
+    if priority_mode() != PriorityMode::Demand || !TRANSLATOR.get() {
+        return;
+    }
+    let want = i32::from(DEMAND_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    if CUR_PRIORITY.get() != want {
+        set_current_thread_priority(want);
+        CUR_PRIORITY.set(want);
+    }
 }
 
 fn threads() -> usize {
@@ -690,16 +758,18 @@ fn threads() -> usize {
 /// (Adapted from vodka 360e65aa, itself from recompdev/tequila b1bafc74, both
 /// GPL-3.0.)
 fn priority() -> Option<(i32, &'static str)> {
-    match std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "normal" | "OFF" | "NORMAL") => None,
-        Some("2" | "highest" | "HIGHEST") => Some((2, "highest")),
-        _ => Some((1, "above normal")),
+    match priority_mode() {
+        PriorityMode::Normal => None,
+        PriorityMode::Demand => Some((0, "demand")),
+        PriorityMode::Above => Some((1, "above normal")),
+        PriorityMode::Highest => Some((2, "highest")),
     }
 }
 
 fn start() {
     let n = threads();
     let priority = priority();
+    let mode = priority_mode();
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -713,11 +783,10 @@ fn start() {
             }
             if let Some((level, _)) = priority {
                 crate::host::disable_thread_power_throttling();
-                // SAFETY: a plain call on this thread of ours.
-                unsafe {
-                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(level));
+                if level != 0 {
+                    set_current_thread_priority(level);
                 }
+                CUR_PRIORITY.set(level);
             }
             loop {
                 let recording = {
@@ -726,9 +795,14 @@ fn start() {
                         if let Some(r) = ready.pop_front() {
                             break r;
                         }
+                        if mode == PriorityMode::Demand && CUR_PRIORITY.get() != 0 {
+                            set_current_thread_priority(0);
+                            CUR_PRIORITY.set(0);
+                        }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
                 };
+                sync_demand_priority();
                 recording.run_guarded();
             }
         };
@@ -1279,10 +1353,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     // SAFETY: as above.
     let gs = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
     let f = front(this);
-    let mut heads: Vec<u64> = Vec::with_capacity(gs.len());
-    let mut blobs: Vec<&[u8]> = Vec::with_capacity(gs.len());
+    // Three group kinds cover the common case. Keep the same packed stream
+    // for larger calls, spilling only when the title repeats group kinds.
+    let mut args = smallvec::SmallVec::<[u64; 5]>::with_capacity(gs.len() + 2);
+    args.extend_from_slice(&[u64::from(count), 1]);
+    let mut blobs = smallvec::SmallVec::<[&[u8]; 3]>::with_capacity(gs.len());
     for g in gs {
-        heads.push(u64::from(g.kind) | u64::from(g.count) << 32);
+        args.push(u64::from(g.kind) | u64::from(g.count) << 32);
         let size = group_record_size(g.kind).unwrap_or(0);
         let bytes = bytes_of(g.records, size * g.count as usize);
         // Retain every `ID3D12Resource*` referenced by texture (offset 24, stride 64)
@@ -1302,8 +1379,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
         blobs.push(bytes);
     }
-    let mut args = vec![u64::from(count), 1];
-    args.extend_from_slice(&heads);
     f.put_with(BARRIER_GROUPS, &args, &blobs);
 }
 
@@ -1538,7 +1613,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                     super::barrier_groups(list, n as u32, std::ptr::null());
                     continue;
                 }
-                let mut groups: Vec<Group> = Vec::with_capacity(n);
+                let mut groups = smallvec::SmallVec::<[Group; 3]>::with_capacity(n);
                 let mut from = 2 + n;
                 for k in 0..n {
                     let head = w[2 + k];

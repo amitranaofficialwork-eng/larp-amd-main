@@ -2037,7 +2037,7 @@ fn block_counts() -> (u64, u64, u64, u64) {
 // index they read from memory. A top level's name is its card address and never changes, so
 // a slot shows our empty top level until the first build there has run ([`Remake`], once per
 // top level), and that address from then on; a build afterwards is in place and changes only
-// what the slot keeps ([`shown_built`]). (Before the first build the address holds no
+// what the slot keeps ([`publish_builds`]). (Before the first build the address holds no
 // structure D3D12 may trace; the title's window test leaves the view's address as it is.)
 
 /// A top level, as a heap slot shows it and keeps it: its buffer, the span of its bytes in a
@@ -2118,44 +2118,38 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     Some(resource)
 }
 
-/// The top level at `dest` was built on `l` into `gpu` (its name), its bytes' span `span`: if
-/// the slots of `dest` do not show it yet (its first build), they show it once `l`'s
-/// submission has finished ([`Remake`]), the empty top level until then; else they keep what
-/// it holds now.
-fn shown_built(
-    l: &HostList,
-    dest: u64,
-    resource: &ID3D12Resource,
-    gpu: u64,
-    span: &Option<Arc<Span>>,
-    holds: &Option<Arc<Holds>>,
-) {
-    {
-        let mut s = heap_slots();
-        if let Some(s) = s.as_mut()
-            && s.built.get(&dest).is_some_and(|b| b.gpu == gpu)
-        {
-            // Built in place: the slots show this buffer already, and keep what it holds now
-            // (the bottom levels of before go once the submissions running now have finished;
-            // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
-            );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
+/// Take the registry lock once for the batch. In-place rebuilds update
+/// existing pins immediately. First builds still become visible only on
+/// retirement, in command order, even for repeated destinations.
+fn publish_builds(l: &HostList, mut tops: Vec<(u64, Shown)>) {
+    if tops.is_empty() {
+        return;
+    }
+    if let Some(s) = heap_slots().as_mut() {
+        tops.retain(|(dest, next)| {
+            let Some(built) = s.built.get_mut(dest).filter(|b| b.gpu == next.gpu) else {
+                return true;
+            };
+            let slots = s.by_handle.values_mut().filter(|(t, _)| t == dest).filter_map(|(_, now)| now.as_mut());
+            for now in std::iter::once(built).chain(slots.filter(|n| n.gpu == next.gpu)) {
+                if let Some(old) = std::mem::replace(&mut now.holds, next.holds.clone()) {
                     crate::host::retire(old);
                 }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
+                if let Some(old) = std::mem::replace(&mut now.span, next.span.clone()) {
                     crate::host::retire(old);
                 }
             }
-            return;
-        }
+            false
+        });
     }
-    let shown = Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() };
+    if tops.is_empty() {
+        return;
+    }
     l.defer_host(move || {
-        H[H_RETIRED].fetch_add(1, Ordering::Relaxed);
-        crate::host::retire(Remake { dest, shown: Some(shown.clone()) });
+        H[H_RETIRED].fetch_add(tops.len() as u64, Ordering::Relaxed);
+        for (dest, shown) in &tops {
+            crate::host::retire(Remake { dest: *dest, shown: Some(shown.clone()) });
+        }
     });
 }
 
@@ -3748,10 +3742,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
-    // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
-    // ([`shown_built`]), once the builds are recorded.
-    #[allow(clippy::type_complexity)]
-    let mut tops: Vec<(u64, ID3D12Resource, u64, Option<Arc<Span>>, Option<Arc<Holds>>)> = Vec::new();
+    let mut tops = Vec::new();
     {
         let mut table_cursor = 0;
         for (k, job) in jobs.iter_mut().enumerate() {
@@ -3920,7 +3911,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             let at = slot.as_ref().map(|s| s.1);
             if job.top {
-                tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
+                tops.push((job.dest, Shown { resource: resource.clone(), gpu, span: span.clone(), holds: holds.clone() }));
             }
             // (an update keeps the full build's qword of the structure it updates, and its own
             // is its newest update's, [`Structure::compacted_size`])
@@ -4105,9 +4096,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         l4.ResourceBarrier(&after);
     }
-    for (dest, resource, gpu, span, holds) in &tops {
-        shown_built(l, *dest, resource, *gpu, span, holds);
-    }
+    publish_builds(l, tops);
     give_sizes(l, post.as_ref(), &jobs, &descs);
     if let Some(scratch) = &scratch {
         l.keep(scratch);

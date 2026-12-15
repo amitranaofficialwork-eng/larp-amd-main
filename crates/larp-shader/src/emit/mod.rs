@@ -142,9 +142,11 @@ pub use lower::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MAX_DIRECT_SLOTS, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE,
+    SHIFT_STRUCTURE, SLOT_DIRECT_BASE, SLOT_FAULTS, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_STRIDE_CBV, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_LIST_WORD, USER_MEMORY_BASE,
+    USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_ZERO, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
+    heap_view_slot, is_direct_constant_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 pub use meshexact::{MeshExact, mesh_exact, mesh_exact_setting, summary as mesh_exact_summary};
@@ -423,6 +425,51 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Table constant views read at fixed offsets directly through root SRVs
+    /// (`SLOT_DIRECT_BASE..`).
+    pub direct_constants: Vec<DirectConstant>,
+}
+
+/// A table constant view promoted into a root SRV of its own (`LARP_CONSTANT_ROOT_SRV`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectConstant {
+    pub root_slot: u8,
+    pub table_param: u8,
+    pub entry: u32,
+    pub end: u32,
+}
+
+/// Whether table constant views read only at fixed offsets are promoted to
+/// direct root SRVs (`LARP_CONSTANT_ROOT_SRV`, default on).
+pub fn constant_root_srv() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_CONSTANT_ROOT_SRV")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_ROOT_SRV_WORDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_root_srv_words(value: Option<bool>) -> Option<bool> {
+    TEST_ROOT_SRV_WORDS.with(|cell| cell.replace(value))
+}
+
+/// Whether fixed-place table descriptor words are passed as `USER_LIST_WORD`
+/// root constants (`LARP_ROOT_SRV=2`, off by default).
+pub fn root_srv_words() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_ROOT_SRV_WORDS.with(|cell| cell.get()) {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_ROOT_SRV").is_ok_and(|v| v.trim() == "2")
+    })
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -493,6 +540,13 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_built(&c, &native, &p)
 }
 
+/// [`translate`] with every table constant view read through the lists
+/// (`lower::with_lists`): for shader replacements and pipelines whose direct
+/// root SRVs push their root signature past 64 dwords.
+pub fn translate_with_lists(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_lists(|| translate(container))
+}
+
 /// [`translate`] of a pixel program's container, as the variant that takes the
 /// quad sample mask: the program begins by killing every pixel whose bit of the
 /// [`USER_QUAD_MASK`] dword is clear, and is depth-tested after it runs
@@ -541,6 +595,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         half_accesses: 0,
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
+        direct_constants: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1421,6 +1476,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        direct_constants: l.direct_constants,
     };
     Ok((shader, wave_size))
 }

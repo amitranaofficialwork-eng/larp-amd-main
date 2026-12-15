@@ -573,6 +573,9 @@ pub(crate) struct Stage {
     /// The stage fell back to the unreplaced translation after D3D12 refused
     /// a pipeline that used a shader replacement (`Shader::unreplaced_translated`).
     pub(crate) fallback: bool,
+    /// The stage runs the list-backed translation (`Shader::lists_translated`)
+    /// after direct root SRVs pushed the root signature past 64 dwords.
+    pub(crate) lists: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Arc<Plan>,
 }
@@ -597,6 +600,10 @@ pub(crate) struct Plan {
     /// The tables whose user-data dword the stage reads or whose entries it
     /// names, by root parameter in order.
     pub(crate) tables: Vec<TablePlan>,
+    /// Table constant views promoted into direct root SRVs (`SLOT_DIRECT_BASE + k`).
+    pub(crate) direct: Vec<larp_shader::emit::DirectConstant>,
+    /// Whether this stage reads `USER_LIST_WORD` root constants (`LARP_ROOT_SRV=2`).
+    pub(crate) list_words: bool,
 }
 
 /// One table of a [`Plan`].
@@ -714,7 +721,14 @@ impl Plan {
             structure_user,
             table_used,
             tables,
+            direct: host.direct_constants.clone(),
+            list_words: host.user_data.iter().any(|u| u.root == RootType::Other(larp_shader::emit::USER_LIST_WORD)),
         }
+    }
+
+    /// Whether any table view promotion (direct root SRVs or `USER_LIST_WORD`) is active.
+    pub(crate) fn promoted(&self) -> bool {
+        !self.direct.is_empty() || self.list_words
     }
 
     /// Whether the shader adds the early bytes of root SRV `slot`'s raw view.
@@ -727,6 +741,8 @@ impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad {
             self.shader.quad_translated()
+        } else if self.lists {
+            self.shader.lists_translated()
         } else if self.fallback {
             self.shader.unreplaced_translated()
         } else {
@@ -818,6 +834,23 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
     None
 }
 
+enum BuildOutcome {
+    Ready(HostPipeline),
+    OverBudget(Vec<bool>),
+    None,
+}
+
+fn root_dwords(params: &[D3D12_ROOT_PARAMETER1]) -> u32 {
+    params
+        .iter()
+        .map(|p| match p.ParameterType {
+            D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+            D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+            _ => 2,
+        })
+        .sum()
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
@@ -832,6 +865,35 @@ impl HostPipeline {
         quad: bool,
         fallback: bool,
     ) -> Option<HostPipeline> {
+        let mut lists = vec![false; 4];
+        loop {
+            match Self::build_once(shaders, g, quad, fallback, &lists) {
+                BuildOutcome::Ready(p) => return Some(p),
+                BuildOutcome::OverBudget(next) if next != lists => lists = next,
+                BuildOutcome::OverBudget(_) | BuildOutcome::None => return None,
+            }
+        }
+    }
+
+    fn build_once(
+        shaders: &[Arc<Shader>],
+        g: Option<&GraphicsState>,
+        quad: bool,
+        fallback: bool,
+        lists: &[bool],
+    ) -> BuildOutcome {
+        macro_rules! or_none {
+            ($e:expr) => {
+                match $e {
+                    Some(v) => v,
+                    None => return BuildOutcome::None,
+                }
+            };
+        }
+        let refuse = |reason: &'static str, s: &[Arc<Shader>]| -> BuildOutcome {
+            refuse(reason, s);
+            BuildOutcome::None
+        };
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -857,7 +919,7 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => Some(or_none!(super::quad_mask_stage(first))),
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -874,33 +936,46 @@ impl HostPipeline {
             stages.extend(quad_stage.as_ref().map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL, false)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if mesh.is_some() && !or_none!(host()).mesh_shaders() {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
-        fn translation(s: &Shader, quad: bool, fallback: bool) -> Option<&Translated> {
+        fn translation(s: &Shader, quad: bool, fallback: bool, lists: bool) -> Option<&Translated> {
             if quad {
                 s.quad_translated()
+            } else if lists {
+                s.lists_translated()
             } else if fallback && s.translated().is_some_and(|t| t.replaced) {
                 s.unreplaced_translated()
             } else {
                 s.translated()
             }
         }
-        let can_fallback =
-            !fallback && stages.iter().any(|&(s, _, q)| !q && s.translated().is_some_and(|t| t.replaced));
-        for &(s, _, quad) in &stages {
-            translation(s, quad, fallback)?;
+        let stage_lists = |idx: usize| lists.get(idx).copied().unwrap_or(false);
+        let can_fallback = !fallback
+            && stages
+                .iter()
+                .enumerate()
+                .any(|(i, &(s, _, q))| !q && !stage_lists(i) && s.translated().is_some_and(|t| t.replaced));
+        for (i, &(s, _, quad)) in stages.iter().enumerate() {
+            or_none!(translation(s, quad, fallback, stage_lists(i)));
         }
-        let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+        let dxils: Vec<Option<Arc<[u8]>>> = stages
+            .iter()
+            .enumerate()
+            .map(|(i, &(s, _, quad))| s.stage_dxil_bytes(quad, fallback, stage_lists(i)))
+            .collect();
         if dxils.iter().any(Option::is_none) {
             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
-            return None;
+            return BuildOutcome::None;
         }
         if compute.is_none() && g.is_none() {
             return refuse("graphics state not kept (plain description)", shaders);
         }
-        let host = host()?;
-        let any_stage_stores = stages.iter().any(|&(s, _, quad)| translation(s, quad, fallback).is_none_or(|t| t.stores));
+        let host = or_none!(host());
+        let any_stage_stores = stages
+            .iter()
+            .enumerate()
+            .any(|(i, &(s, _, quad))| translation(s, quad, fallback, stage_lists(i)).is_none_or(|t| t.stores));
         // System root SRVs bound to the same GPU VA in every stage (the heap's
         // shifts/strides tables and the title-memory directory): when both
         // stages of a graphics pipeline declare one, share a single root
@@ -915,8 +990,8 @@ impl HostPipeline {
             compute.is_none()
                 && stages.len() >= 2
                 && is_shared_sys_srv(slot)
-                && stages.iter().all(|&(s, _, q)| {
-                    translation(s, q, fallback).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
+                && stages.iter().enumerate().all(|(i, &(s, _, q))| {
+                    translation(s, q, fallback, stage_lists(i)).is_some_and(|tr| tr.host.root_srvs.contains(&slot))
                 })
         };
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
@@ -930,10 +1005,11 @@ impl HostPipeline {
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
         let mut bound = Vec::new();
-        for &(shader, visibility, quad) in &stages {
-            let translated = translation(shader, quad, fallback)?;
+        for (i, &(shader, visibility, quad)) in stages.iter().enumerate() {
+            let sl = stage_lists(i);
+            let translated = or_none!(translation(shader, quad, fallback, sl));
             let t = &translated.host;
-            let stage_fallback = fallback && !quad && shader.translated().is_some_and(|t| t.replaced);
+            let stage_fallback = fallback && !quad && !sl && shader.translated().is_some_and(|t| t.replaced);
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
@@ -945,6 +1021,7 @@ impl HostPipeline {
                 heap_structures: !stage_fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 fallback: stage_fallback,
+                lists: sl,
                 plan: translated.plan(),
             };
             let dwords = t.user_data_dwords();
@@ -1027,7 +1104,7 @@ impl HostPipeline {
                                 | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                             OffsetInDescriptorsFromTableStart: 0,
                         }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().unwrap();
                         out.push((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
                             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
@@ -1117,7 +1194,7 @@ impl HostPipeline {
             && mesh.is_none()
             && g.is_some_and(|g| g.topology.0 == RECTANGLES)
             && stages.first().is_some_and(|&(vs_shader, _, vs_quad)| {
-                let Some(vs_t) = translation(vs_shader, vs_quad, fallback) else {
+                let Some(vs_t) = translation(vs_shader, vs_quad, fallback, stage_lists(0)) else {
                     return false;
                 };
                 let ps_dxil = dxils.get(1).and_then(|o| o.as_deref());
@@ -1125,6 +1202,18 @@ impl HostPipeline {
             });
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
+        if root_dwords(&params) > 64 {
+            let next: Vec<bool> = (0..stages.len())
+                .map(|i| {
+                    let (s, _, q) = stages[i];
+                    stage_lists(i)
+                        || (!q && bound[i].plan.promoted() && !translation(s, q, fallback, false).is_some_and(|t| t.replaced))
+                })
+                .collect();
+            if next != lists[..stages.len()] {
+                return BuildOutcome::OverBudget(next);
+            }
+        }
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
@@ -1134,11 +1223,14 @@ impl HostPipeline {
                     ?shaders,
                     "host root signature: refused with a shader replacement, retrying with the translation"
                 );
-                return Self::build(shaders, g, quad, true);
+                return match Self::build(shaders, g, quad, true) {
+                    Some(p) => BuildOutcome::Ready(p),
+                    None => BuildOutcome::None,
+                };
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                return None;
+                return BuildOutcome::None;
             }
         };
         // Only names the cached blobs from here on.
@@ -1183,7 +1275,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                Err(_) if super::blobs::passed_over() => return BuildOutcome::None,
                 Err(e) if can_fallback => {
                     tracing::warn!(
                         error = %e,
@@ -1191,13 +1283,16 @@ impl HostPipeline {
                         "host pipeline: refused with a shader replacement, retrying with the translation"
                     );
                     host.log_messages();
-                    return Self::build(shaders, g, quad, true);
+                    return match Self::build(shaders, g, quad, true) {
+                        Some(p) => BuildOutcome::Ready(p),
+                        None => BuildOutcome::None,
+                    };
                 }
                 Err(e) => {
                     // One line per refused pipeline (the answer is kept, `make.rs`): what the
                     // runtime and the driver judged.
                     let cs = stages[0].0;
-                    let t = translation(cs, false, false);
+                    let t = translation(cs, false, false, stage_lists(0));
                     tracing::warn!(
                         error = %e,
                         ?shaders,
@@ -1210,7 +1305,7 @@ impl HostPipeline {
                         "host pipeline: refused"
                     );
                     host.log_messages();
-                    return None;
+                    return BuildOutcome::None;
                 }
             };
             tracing::trace!(?shaders, "host pipeline: made");
@@ -1223,7 +1318,7 @@ impl HostPipeline {
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
-            return Some(HostPipeline {
+            return BuildOutcome::Ready(HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
@@ -1285,7 +1380,7 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
+                Err(_) if super::blobs::passed_over() => return BuildOutcome::None,
                 Err(e) if can_fallback => {
                     tracing::warn!(
                         error = %e,
@@ -1293,19 +1388,22 @@ impl HostPipeline {
                         "host mesh pipeline: refused with a shader replacement, retrying with the translation"
                     );
                     host.log_messages();
-                    return Self::build(shaders, Some(g), quad, true);
+                    return match Self::build(shaders, Some(g), quad, true) {
+                        Some(p) => BuildOutcome::Ready(p),
+                        None => BuildOutcome::None,
+                    };
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
                     host.log_messages();
-                    return None;
+                    return BuildOutcome::None;
                 }
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
-            return Some(HostPipeline {
+            return BuildOutcome::Ready(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
@@ -1335,7 +1433,7 @@ impl HostPipeline {
         // vertices), eliminating NVIDIA Ampere's GS VPC/serializer overhead.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES && !zero_gs_rect {
-            let vs = dxils[0].as_deref()?;
+            let vs = or_none!(dxils[0].as_deref());
             match larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
@@ -1421,7 +1519,7 @@ impl HostPipeline {
         let mut made = make(&desc, &name(rect_gs.as_ref()));
         if made.is_err() && super::blobs::passed_over() {
             // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-            return None;
+            return BuildOutcome::None;
         }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
@@ -1440,12 +1538,15 @@ impl HostPipeline {
                     "host pipeline: refused with a shader replacement, retrying with the translation"
                 );
                 host.log_messages();
-                return Self::build(shaders, Some(g), quad, true);
+                return match Self::build(shaders, Some(g), quad, true) {
+                    Some(p) => BuildOutcome::Ready(p),
+                    None => BuildOutcome::None,
+                };
             }
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 host.log_messages();
-                return None;
+                return BuildOutcome::None;
             }
         };
         tracing::trace!(?shaders, "host pipeline: made");
@@ -1463,7 +1564,7 @@ impl HostPipeline {
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
-        Some(HostPipeline {
+        BuildOutcome::Ready(HostPipeline {
             compute: false,
             mesh: false,
             pso,

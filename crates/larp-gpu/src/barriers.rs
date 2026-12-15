@@ -1709,6 +1709,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            if crate::ride::active() {
+                use crate::ride::{Metric::*, add};
+                add(TitleBatches, 1);
+                add(GlobalEntries, read.kept.len() as u64);
+                add(FullGlobals, read.kept.iter().filter(|g| **g == FULL).count() as u64);
+                add(Widened, u64::from(read.widened));
+                add(AnyAccess, u64::from(read.any_access));
+                add(TextureEntries, read.textures.len() as u64);
+            }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
             if read.twins.is_empty() {
@@ -1758,6 +1767,9 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    if crate::ride::active() {
+        crate::ride::add(crate::ride::Metric::SyncWaits, 1);
+    }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);

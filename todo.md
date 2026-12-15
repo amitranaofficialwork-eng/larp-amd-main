@@ -1,8 +1,43 @@
-# RX 6750 XT Optimisation Worklist & Pass #3 Roadmap
+# RX 6750 XT Optimisation Worklist & Pass #4
 
 > **Hardware Profile:** AMD Radeon RX 6750 XT (`1002:73df`, RDNA 2 `gfx1031`, 12 GB VRAM) · Ryzen 5 9600X · 32 GB DDR5 @ 5200 MT/s · Windows 11 26H2 · Xbox Series X `1.0.2.1` (`1920x1080` native TAAU)
 > **Rule:** Strict **1:1 console visual parity** — no dropped effects, no shortened RT rays, no destructive upscaling.
-> **Reminder:** `LARP_KEEP_SRV_LAYOUT=1` is temporarily enabled in runtime `launcher.ini` for Run 4B's steadier lows; **remove `LARP_KEEP_SRV_LAYOUT=1` if any visual artifact appears or when reverting to default safety**.
+> **Benchmark baseline** — Run 5A defaults, Wave64, Game Default TAAU, frame generation off. Leave `LARP_ROOT_SRV` and `LARP_KEEP_SRV_LAYOUT` unset. Run 5B lost 2.6% warm FPS. Keep the layout override off for FSR 2× FG (`vodka-rdna #128`). Runs 5A and 5B reported 4800 MT/s RAM.
+
+## Pass #6 — 2026-12-15
+
+- [x] **Repair the opt-in direct path.** Use the mapped pointer only with an idle submission and no pending stripe. Keep initial fill and unsafe writes queued. Serialize feed access in direct mode. Both experimental paths default off.
+- [x] **Instrument transfers.** `BENCH_PROFILE=heap` records early/late drains, copy signals, tiles, mip stages, direct coverage, scatter eligibility and fallback counts. Separate scatter from warm pipeline identity. Verify mixed overlapping writes by GPU readback.
+- [x] **6A control.** Archived log and profiles. Warm 35.66 FPS, 22.225 / 19.205 lows and 41.482 ms P99. 5,287 eligible batches across 80.9% of warm frames. See [benchmark history](benchmark%20history.md).
+- [x] **Prepare 6B.** Added only `HEAP_SCATTER=1` and verified the 6A launcher backup. Direct stays off.
+- [x] **Measure 6B.** All 5,206 eligible warm batches dispatched, covering 34.01% of recorded heap bytes. Warm 36.245 FPS, 23.035 / 21.075 lows, P99 41.3965 ms. See [benchmark history](benchmark%20history.md).
+- [x] **6C direct only.** Warm 35.53 FPS, 23.83 / 21.33 lows and 39.5335 ms P99. Direct handled 11.21 GB across 3,123 warm frames. 5,719 queued batches remained eligible for scatter.
+- [x] **6D combined.** Both paths handled bytes in 2,711 warm frames. 34.775 FPS, 23.395 / 20.095 lows and 39.5905 ms P99. 6C led on pacing and 6B on average FPS.
+- [x] **6E direct only, profiling off.** Warm 35.77 FPS, 23.64 / 20.79 lows, 39.1555 ms P99. Keep as the pacing baseline. 6B still leads average FPS with profiling enabled.
+- [ ] **Check first-ride camera discrepancy.** Both 6D and 6E started at zero and recorded a maximum of about 3,916 m in ride 1 only. Log when the offset first changes alongside game time and elapsed time. Compare rides 2–3 separately.
+- [ ] **Visual verification.** Inspect moving reflections, glass, wet roads and rain against the reference. The benchmark graph cannot confirm rendering quality.
+- [ ] **Pass #7 streaming investigation.** Across 6A–6E warm runs, seconds 26–31 contained 8 of 10 complete seconds with ≥50 ms frames. In the profiled runs, six of seven such frames in this window had ≥1,000 mip ops. Check whether preparation delays queue submission before changing synchronization.
+- [x] **Check pipeline wait recurrence in 6C.** The 35.095 ms wait in 6B at second 26 did not recur. Longest measured 6C wait was 3.082 ms at second 50. Track separately from the mip bursts in seconds 26–29.
+- [ ] **Investigate streaming bursts.** In 6A, three of four warm frames ≥50 ms had 1,618–2,386 mip ops. Separate texture acquisition and list opening from resolution and command recording. Check small sends separately for ride 3 second 48. Preserve mip ordering, all detail levels and visual quality.
+
+## Pass #5B — 2026-12-15
+
+- [x] **Validate Route 1 after restoring above-normal priority.** Warm 35.505 FPS, 21.47 FPS 1% low, 42.5365 ms P99. Better lows than Pass #5, still behind 4A. See [benchmark history](benchmark%20history.md).
+- [x] **Verify SAM/ReBAR.** Windows allocated a 16 GiB large BAR for the RX 6750 XT. D3D12 reports GPU upload support and the GPU upload mapping test passed. Leave BIOS settings alone.
+- [x] **Audit direct writes before enabling them.** Pass #6 connects the previously unused mapping behind explicit opt-in and conservative ordering checks. Live coverage remains open.
+- [x] **Prepare separate scatter measurements.** Counters and mixed-queue validation landed in Pass #6. See the open 6A/6B tests above.
+
+## Pass #4 — 2026-12-15
+
+- [x] **4A, command recording and streaming** — Inline up to three title root constants, use stack storage for up to three barrier groups on record and replay, create back lists outside the recording lock, skip unused prefix read indices, yield during descriptor contention and retry immediately after wake, batch RT slot publication, and decommit cold whole blocks outside the pager locks. Keep the existing retention cap, in-flight read protection and synchronous allocation rollback.
+- [x] **4B, opt-in only** — `LARP_SCOPED_BARRIERS=1` scopes promoted constant copies. Aliased or unclassified sources retain the global UAV barrier. General title barriers, RT ray lengths, shader translations and quality settings stay unchanged.
+- [x] **Measure 4A against Pass #3 Run 5A** — 36.41 vs 36.855 FPS warm (−1.2%). See [benchmark history](benchmark%20history.md). Ride 3 reached a 21.91 FPS 0.1% low, while ride 2 had a 61.26 ms hitch in measured second 33.
+- [x] **4A.1 profiling build** deployed with verified 4A backup. The [ride profiler](crates/larp-gpu/src/ride.rs) captures upload stages, submission stalls, title barriers, sync waits, hair dispatches and promoted copy coverage. See [benchmark history](benchmark%20history.md) for the offline tests and counter definitions.
+- [x] **Measure seconds 31–37** on 4A.1. Six of nine ≥50 ms warm frames occurred earlier, in seconds 24–30. Inspect mip bursts and small-buffer sends. Retain matched RAM and VRAM conditions for repeat comparisons.
+- [x] **Verify 4B coverage** — zero promoted copies across 6,321 measured frames. Reserve the toggle for a scene with confirmed coverage.
+- [ ] **Trace hair IB consumers** after the UAV store in `48426bae580a080c`. Correlate direct and indirect dispatch counts with `FullGlobals`, `SyncWaits` and queue gaps. Establish resource identity and ordering before changing any barrier.
+- [x] **Offline screening of #2511 and #2512** on 20 shaders. Nineteen conservative guard removals across four programs, including one reflection shader. Zero discard or output-arm removals. Keep both candidates outside the player while the live performance and image tests below remain open.
+- [ ] **Check visual parity separately** using matched full-resolution frames and motion sequences. Inspect car paint and glass, wet roads, rain streaks, shadows and bright edges. The saved 5B settings report `reflection_quality = title (low)` and 1920×1080 output. Verify internal render size separately. Keep an existing reflection issue distinct from a change introduced in 4A or 4B.
 
 ## Active Pass #3 Targets (Multi-ms GPU Bottlenecks)
 These directly pair our `Route 1` `LARP_GPU_TIMING=1` hotspots with verified upstream fixes from `larpcity/larp` (`v1.4-rc.1` / `main` / `#6874`), `vodka-rdna` (`v1.4.1-pre.2`), and `CNF-KittyGasm`:
@@ -11,17 +46,22 @@ These directly pair our `Route 1` `LARP_GPU_TIMING=1` hotspots with verified ups
 - [ ] **P0 · Bounded Warm LIFO Pager Pool & Off-Lock Decommits (`pager.rs`, `larpcity #6758`) & Upload Arena Recycling (`#6796`):** Reduce VirtualFree/VirtualAlloc decommit lock contention and recycle fence-tracked upload arenas/texevents cleanly.
 - [ ] **P1 · Title Barriers & Hair IB Sync Audit (`barriers.rs`, `list.rs`, `48426bae580a080c`):**
   - Audit `4.12–5.65 ms/frame` (`611–725 cmds/f`) `title barriers` and `48426bae580a080c` (`CSGenerateHairIB`, `0.39–7.62 ms/f`, max `22.18 ms`) queue/barrier stalls.
-- [ ] **P1 · Native `1080p` Line Scaling (`larpcity #6803`):** Preserve exact `1080` render lines at native scale instead of rounding to `1072` (plus DRED/stability checks).
+- [x] **P1 · Native `1080p` Line Scaling (`larpcity #6803`):** Implemented exact native render sizing (`scale >= 1.0`) in `dlss.rs` & `settings/look.rs` instead of 16-pixel rounding to `1072`/`1088`.
 
 ### Track 2 — Root SRVs & Hot Shader Descriptors (`larp-shader` / `larp-gpu`)
-- [ ] **P0 · Constant Views & List Words as Root SRVs (`larpcity #6874`, `iurysf:constant-root-srv` / `root-srv-2-list-words`):**
-  - Promote constant view-heap descriptors & fixed list words to root SRVs/constants (**`-6.31 ms/frame`** reported on `larpcity` with 1.31T differential checks).
-- [ ] **P0 · Repeated `NonUniform` `%290` Waterfalls (`3cf39f4495b908d0`, `e06a21f3cea46973` — Worklist #2):**
-  - Pass #2 pruned `2` guarded heap calls per shader (`23->21`, `21->19`); eliminate the remaining **`10x` `%301`-guarded `%290` `NonUniform` handle waterfalls** (via safe `NonUniform` dominance/replace/hoist audit) across `80–105` dispatches/frame (`1.2–6.7 ms/f`).
+- [x] **P0 · Constant Views & List Words as Root SRVs (`larpcity #6874`, `iurysf:constant-root-srv` / `root-srv-2-list-words`):**
+  - Promoted constant view-heap descriptors to root SRVs (`LARP_CONSTANT_ROOT_SRV=1` default ON) and fixed list words to root constants (`LARP_ROOT_SRV=2` opt-in).
+- [ ] **P0 · Guarded `NonUniform` Waterfalls (`3cf39f4495b908d0`, `e06a21f3cea46973` — Worklist #2):**
+  - Audited remaining `nonUniformIndex = true` `createHandleFromHeap` calls (`%273` / `%275`): all sit behind sentinel-index guard branches (`icmp ne 0 / 0x3fffffff`) where `hoist_heap_handles()` intentionally preserves `nonUniform=true` safety. Keep untouched unless replaced cleanly or proved safe across inactive sentinel lanes.
 - [ ] **P1 · Shadow Shader `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`, `1.29–2.55 ms/f`):**
   - Audit replacement HLSL (`shaders/replace/191ecaed66eea3b1.compute.hlsl`) for RDNA 2 Wave64 register pressure & view lookups.
 - [ ] **P2 · Safe AMD `FAST_FP` (`0x19`, no `nnan`/`ninf`) (`vodka-rdna v1.4.0`):**
   - Keep strict default off for 1:1 parity, optionally harden `0x1f -> 0x19` for opt-in `FAST_FP` testing.
+
+### Done in Pass #3 (`2026-12-15`, `4A906261...` — Route 1 runs 5A and 5B complete)
+- [x] **Ported `larpcity/larp #6874` (`root-srv-1-constant-views` + `root-srv-2-list-words`):** Implemented `DirectConstant` (`t128..`, `LARP_CONSTANT_ROOT_SRV=1` default ON) + `USER_LIST_WORD` root constants (`LARP_ROOT_SRV=2` opt-in), `HostPipeline::build` over-64-dword budget fallback, `shader_cache` `Version=3`, `note_card_write` / `card_constants_padded`, and `opt.rs` restored missing `pr3145_tests`.
+- [x] **Ported `larpcity/larp #6803` (`1080p` exact native render sizing):** `dlss.rs` & `settings/look.rs` return exact `(width, height)` when `scale >= 1.0`.
+- [x] **Verified offline:** `larp-shader` `213/213`, `larp-gpu` `506/506`, `larp-hle` `272/272` (`0` failed); `17/17` shaders + D3D12 PSOs validated with `bin\shader-replace` (`0` replacements refused under default `LARP_CONSTANT_ROOT_SRV=1`; note `b58eb3ca6ee46427` prebuilt HLSL replacement refuses & falls back to translated shader under `LARP_ROOT_SRV=2` because `t252` is removed); Top-8 DXIL sizes trimmed further (`39f0e9aeb156a61c` `heap 66->35`, `19acd330dacc8f32` `heap 180->155`, `d4f7cbbbf181e452` `heap 253->152`).
 
 ### Done in Pass #2 (`2026-12-15`, `7EDD057F...` — `38.3` avg, Run 4B `LARP_KEEP_SRV_LAYOUT=1` `24.67 / 21.56` warm lows)
 - [x] **DCC/HTILE SRV Layout Preservation (`LARP_KEEP_SRV_LAYOUT=1`, `vodka-rdna #78`) & Off-Lock `ownedslab` Heap Drops (`#6276`):** Added `bracket_in_list` / `HostList::layouts_for_read_copy` / off-lock `SLABS` & `SHARED` drops (`506/506` `larp-gpu` tests). Benchmarked A/B: avg FPS flat (`38.3`), warm lows slightly smoother (`24.67/21.56`). *(Kept on for now — remove `LARP_KEEP_SRV_LAYOUT=1` if any artifact appears.)*
@@ -32,6 +72,34 @@ These directly pair our `Route 1` `LARP_GPU_TIMING=1` hotspots with verified ups
 - [x] **Constant `waveReadLaneFirst(Const)` folding** in pixel shaders (`19acd330dacc8f32` `heap 180->160`, `d4f7cbbbf181e452` `heap 253->196`) while keeping dynamic `keep_first_lane` per-block (`59b1ba494f18c894` RX 6000 fix).
 - [x] **Post-descriptor trivial `Op::Phi` collapse + `get_dimensions_handles()`-scoped `nonUniformIndex` cleanup** (`39f0e9aeb156a61c`: `heap 66->39 (-41%)`, `phi 517->475`, trivial `22->0`).
 - [x] **GPU-work-midpoint FG pacing (`LARP_FG_PACE_MADE`) & 12 GB texture heap slab right-sizing (`3c7f388`, `003f7f1`)**; benchmarked Wave64 vs Wave32 (`37.03` rejected) and verified Pass #1 stability (`39.12 / 37.77 / 37.65 fps`, `0` crashes).
+
+### Track 3 — VODKA `v0.7.3` / `v0.7.4`, Open PRs & Upstream Backlog (`0%` Cache-Churn / Parity / Shader)
+Reviewed `skuza-oss/vodka` (`v0.7.2`–`v0.7.5` + open PRs/issues), `VGLALALA/vodka-rdna` (`v1.4.1-pre.2` + open issues/PRs), and `larpcity/larp` (`v1.4-rc.1` + open PRs). `LARP_HEAP_DIRECT` was already present. The grouped items below remain open where only part of the work landed in 4A or 4B.
+
+#### Shader Compiler (`larp-shader` — offline RGA / DXIL / PSO verified first)
+- [ ] **P0 · Unwrap Safe `v_mul_legacy_f32` Zero Guards (`vodka PR #2511`, `simplify_legacy_muls`):** Unwrap `select(eq0, 0.0, a * b)` guards whenever every consumer maps `NaN -> 0.0` bit-exactly (`Saturate`, `FMax(0.0, x)`, etc.). Directly targets **`a53a7977fe762268`** (`2,348` `v_mul_legacy_f32` guards, `0.46–1.64 ms/f` / `285 KB` DXIL).
+- [ ] **P1 · Deduplicate `dx.op.discard` & Dead `storeOutput` Arms (`vodka PR #2512`, `dedup_discards`):** Deduplicate identical `dx.op.discard(82, cond)` calls per block & drop `false` discriminators/dead `storeOutput` select arms in MRT alpha-tested G-buffer pixel shaders (`43fc2af1f70920f1`, etc.).
+- [ ] **P2 · Heap Byte-Offset Views (`larpcity PR #6846` / `#6847`):** Read heap word bytes 4/8/12 bytes into a unit and name byte-offset buffer views off 16 in heap view.
+
+#### CPU Prep, Scheduling & Barrier Stalls (`larp-gpu` / `larp-hle` — zero shader cache rebuild)
+- [ ] **P0 · Scoped Barriers & Enhanced Buffer Barriers (`vodka v0.7.3/v0.7.4` `VODKA_SCOPED_BARRIERS=1` / `#2554`):**
+  - Replace coarse `SYNC_ALL` waits/UAV barriers with scoped execution/buffer barriers (`#6757` BVH UAVs, `card_constants_padded` GPU-write visibility for rain particle counters). Targets **`4.12–5.65 ms/frame` `title barriers`**!
+- [ ] **P0 · Submission Planner & Command List Prep (`vodka #2478`, `#2469`, `#2450`, `#2440`, `#2473`):**
+  - Skip building prefix read index when submission tail has no later title writes (`#2478`); preserve promoted fills across non-overlapping barriers (`#2469`); skip double priority marks (`#2450`), short-batch sort-key allocs (`#2440`), and small root-constant heap allocs (`#2473`). Targets `4.2–6.5 ms/f` CPU prep (`6,000–10,000` draws/f).
+- [x] **P0 · Translator Priority, Copy-Queue & Bench Overhead Cleanup (`list/thin.rs`, `host.rs`, `ride.rs`):**
+  - Implemented `PriorityMode::Demand` (`list/thin.rs`, opt-in via `LARP_THIN_PRIORITY=demand`; reverted default back to `Above` in Pass #5B per `VODKA PR #2352` after Pass #5 recorded worse lows on 6C/12T), per-submission `copy_send` `PendingCopy` coalescing (`host.rs`), `mips_send` `MIPS_SCRATCH` + push-time upload-buffer dedup (`host.rs`), and opt-in `LARP_BENCH_PROFILE=1` (`ride.rs`). (Already present: `LARP_HEAP_DIRECT` scaffolding with a mapping disconnected until Pass #6, `runtime.rs` EcoQoS disable, `sendprep #2478`, `Root::Short #2473`, `pager.rs` deferred cold `VirtualFree`, `rt.rs` `publish_builds`.)
+- [ ] **P1 · Further Worker & Sync Tuning (`vodka v0.7.4`):**
+  - Dynamic LPT render-phase splits (`track_cell` + 4-way Lighting/Phase 11), `safecopy::Step` release elision (`#1260`), `texture_drain` scratch/barrier tuning. See the independent scatter test above.
+
+#### VRAM Leakage, Pool Fragmentation & Streaming (`larp-gpu` — zero shader cache rebuild)
+- [ ] **P0 · Long-Session VRAM Creep & Sparse Geometry Heaps (`vodka #2358`, `#2375`, `#2457`, `#6865`, `#6852`):**
+  - Isolate `4 MiB` sparse geometry chunks into dedicated `CardGeometry` heaps (`#2457`) instead of saturating shared `64/128 MiB` `Card` heaps; audit `no_pool` / pooled command-allocator retirement (`#2358`/`#2375`); add `fast-bcpack 0.2.0` (`#470`), off-thread `larp-heap-release` teardown (`256 MiB` cap), dynamic kept mip ceiling (`#6852`), and `PageBits` 64 KiB radix (`watch.rs`).
+
+#### RDNA 2 Visual Parity & Stability Checks (Open Backlog)
+- [ ] **P1 · Rain Streaks, Water/Puddles, Car Glass & Reflections Parity Audit:**
+  - Verify falling rain streaks work under `#6874` (`vodka #2554` / `v0.7.4`).
+  - Audit car reflections graininess at `1080p` native TAAU (no FG/upscale), wet sand/puddle black tiles (`vodka #2475` RDNA 2), water local-light dark strips (`vodka #2585` `6f225b641c5b0708`), bright interior reflections (`vodka #2582`), and car-window bands (`vodka #2573` / `vodka-rdna #141`).
+  - Keep `LARP_KEEP_SRV_LAYOUT=1` OFF whenever testing FSR 2× FG (`vodka-rdna #128`), and evaluate `vodka #2539` (AMD replacement swapchain FG pacing) when testing FG later.
 
 ---
 

@@ -610,6 +610,10 @@ struct Block {
     committed: u32,
 }
 
+/// A block awaiting VirtualFree is neither live nor on a buddy free list.
+/// Keep its full buddy order reserved until the system call has finished.
+type Decommits = smallvec::SmallVec<[(u32, Block); 4]>;
+
 /// A small page: whether it holds GPU chunks, and which of its 16 slots are
 /// handed out.
 #[derive(Clone, Copy, Debug)]
@@ -969,7 +973,14 @@ impl State {
 
     /// Gives back the block at `address` that was handed out as `kind` for
     /// `bytes`: its bytes counted, or None (said) if no such block is live.
-    fn unblock(&mut self, address: usize, bytes: u64, kind: Kind, what: &str) -> Option<Block> {
+    fn unblock(
+        &mut self,
+        address: usize,
+        bytes: u64,
+        kind: Kind,
+        what: &str,
+        cold: Option<&mut Decommits>,
+    ) -> Option<Block> {
         let page = self.page_of(address).filter(|&p| self.address(p) == address);
         let Some((page, b)) = page.and_then(|p| Some((p, *self.blocks.get(&p)?))) else {
             breach(format_args!("{what}: {address:#x}+{bytes:#x} is no block handed out; nothing is given back"));
@@ -985,7 +996,20 @@ impl State {
             return None;
         }
         self.blocks.remove(&page);
-        self.give(page, b.order as usize, b.committed);
+        // Only defer cold, whole blocks from a normal free. Rollback needs
+        // the space immediately, and in-flight reads must still settle.
+        if let Some(cold) = cold
+            && b.committed > keep_pages().saturating_sub(self.kept)
+        {
+            if self.written(page, b.order as usize) {
+                self.resting.push((page, b.order as usize, b.committed));
+                add(RESTED, 1);
+            } else {
+                cold.push((page, b));
+            }
+        } else {
+            self.give(page, b.order as usize, b.committed);
+        }
         self.counted = self.counted.saturating_sub(round64k(bytes));
         // The buffers whose memory lies in it have their pieces released, and the
         // ray-tracing structures named in it end.
@@ -1460,7 +1484,7 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8) -> Re
                 let _ = st.unslot(t, at, slots_for(s), "a refused map's hand-out back");
             } else {
                 let kind = if i >= virtuals { Kind::Gpu } else { Kind::Cpu };
-                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back");
+                let _ = st.unblock(at, round64k(s), kind, "a refused map's hand-out back", None);
             }
         }
         t.set_used(t.used() - blocks);
@@ -1510,6 +1534,8 @@ pub unsafe fn free_map(map: *mut u8) {
     };
     let used_before = t.used();
     let mut freed_slots = FreedSlots::default();
+    let mut cold = Decommits::new();
+    let base = st.base;
     // The first physical chunk, as the header says.
     let first_physical = virtuals;
     if kept != 0 && virtuals != 0 {
@@ -1535,7 +1561,7 @@ pub unsafe fn free_map(map: *mut u8) {
             continue;
         }
         let bytes = round64k(size);
-        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk").is_none() {
+        if st.unblock(at, bytes, if gpu { Kind::Gpu } else { Kind::Cpu }, "a map's chunk", Some(&mut cold)).is_none() {
             continue;
         }
         t.set_used(t.used().wrapping_sub(bytes));
@@ -1547,6 +1573,18 @@ pub unsafe fn free_map(map: *mut u8) {
     let freed_budget = t.used() < used_before;
     drop(g);
     drop(t);
+    if !cold.is_empty() {
+        // No title data is touched past this point. Never expose the pages to
+        // another allocation between releasing the locks and decommitting.
+        for &(page, b) in &cold {
+            State::decommit_at(base, page, b.committed);
+        }
+        if let Some(st) = state().as_mut().filter(|st| st.base == base) {
+            for (page, b) in cold {
+                st.buddy.give(page, b.order as usize);
+            }
+        }
+    }
     notify_freed(freed_budget, freed_slots);
 }
 
@@ -2013,6 +2051,26 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
+    }
+
+    #[test]
+    fn cold_block_is_unavailable_until_the_whole_order_is_returned() {
+        with_map_pool(4 * PAGE as u64, 4, |_, st| {
+            let size = 3 * PAGE as u64;
+            let at = st.block(size, Kind::Cpu).unwrap();
+            let mut cold = Decommits::new();
+            // Simulate a full retention budget independently of the user's limit.
+            st.kept = keep_pages();
+            st.unblock(at, size, Kind::Cpu, "test", Some(&mut cold)).unwrap();
+            st.kept = 0;
+            assert_eq!(cold.len(), 1);
+            assert!(st.buddy.take(0).is_none());
+            let (page, b) = cold.pop().unwrap();
+            assert_eq!((b.order, b.committed), (2, 3));
+            State::decommit_at(st.base, page, b.committed);
+            st.buddy.give(page, b.order as usize);
+            assert_eq!(st.buddy.take(2), Some(page));
+        });
     }
 
     #[test]

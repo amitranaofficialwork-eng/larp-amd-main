@@ -69,6 +69,17 @@ pub(crate) fn direct_wanted() -> bool {
     direct::wanted()
 }
 
+/// Called after STARTED advances, before this submission can enqueue a
+/// copy. A writer which saw the previous idle state reserved WRITE_ORDER
+/// under the feed lock. Join that writer before even the early drain.
+/// New writers see STARTED through the same lock and use staging.
+pub(crate) fn submission_started() {
+    if direct::in_use() {
+        let _feed = feed();
+        let _order = direct::write_order();
+    }
+}
+
 /// Whether the fed heap may be made in card memory the CPU maps
 /// ([`direct::mapped_heap_allowed`]).
 pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
@@ -974,6 +985,11 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, piece: Piece, at: u64, len: u64) {
+        // An extension can enter a new stripe even when it needs no new
+        // queue entry. Mark it before the merge's early return.
+        if self.direct != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         let Piece { buffer, offset, data, arena } = piece;
         let room = if arena.is_some() { len.next_multiple_of(16) } else { len };
         let seq = next_seq();
@@ -995,9 +1011,6 @@ impl Feed {
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
-        if self.direct != 0 {
-            direct::queued(at as usize, (at + len) as usize);
-        }
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1102,6 +1115,10 @@ impl Feed {
         later: &mut Vec<(usize, *mut u8, usize)>,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
+            return Ok(false);
+        }
+        // Keep buffered writes batched while the destination is busy.
+        if !direct::idle_for_write(to - from) {
             return Ok(false);
         }
         // Buffered small writes hold older bytes: queue them first (marked
@@ -1623,6 +1640,13 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
 /// into `sc` to be coalesced completely outside the shard locks.
 /// Returns `(generation, small_min_at, small_max_end)`.
 fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer) -> (usize, u64, u64) {
+    // Direct mode is fixed before the range is published. All writers,
+    // including its queued fallbacks, then use the single feed lock.
+    // Preserve the generation handoff without locking empty shards.
+    if direct::in_use() {
+        sc.writes.clear();
+        return (next_generation(), u64::MAX, 0);
+    }
     let shards = shards();
     if sc.scratch_pool.len() < shards.len() {
         sc.scratch_pool.resize_with(shards.len(), Vec::new);
@@ -1812,23 +1836,26 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // `LARP_HEAP_DIRECT`: announcements written in place, once this
         // fill's copy has run ([`direct`]).
-        if let Some(mapped) = shadow.fed_mapping() {
+        let mapped = shadow.fed_mapped();
+        let requested = direct_wanted();
+        #[cfg(feature = "diagnostics")]
+        let checking = check_on();
+        #[cfg(not(feature = "diagnostics"))]
+        let checking = false;
+        if requested && !checking && let Some(mapped) = mapped {
             feed.direct = mapped as usize;
             direct::start(end - start);
-            tracing::info!(
-                "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT=1): announcements written in place, \
-                 no copy queue, once the first fill has run"
-            );
         }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
+        let direct_active = feed.direct != 0;
         drop(feed);
         drop(made);
         tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            mapped = mapped.is_some(), direct_requested = requested, direct_active, checking,
+            "the title's graphics heap {start:#x}+{len:#x}: initial fill queued, direct writes require an idle heap"
         );
         return true;
     }

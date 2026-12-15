@@ -147,6 +147,7 @@ struct Bench {
     off_most: f32,
     /// The times between the title's presents during the run, in ms.
     frames: Vec<f32>,
+    profile: larp_gpu::ride::Profile,
     presented: Option<Instant>,
     /// The ride's time at which its camera first leaves where the route starts: frames count from then.
     moves_from: Duration,
@@ -450,6 +451,7 @@ fn new_bench(route: usize, record: bool, (shots, length): Route, rest: Vec<(usiz
         off: 0.0,
         off_most: 0.0,
         frames: Vec::with_capacity(if record { 0 } else { 16 * 1024 }),
+        profile: Default::default(),
         presented: None,
         longest: (0.0, 0, 0.0),
         noticed: None,
@@ -620,6 +622,7 @@ pub(super) fn presented() {
     let mut bench = held(&BENCH);
     let Some(b) = bench.as_mut() else { return };
     if let Some(before) = b.presented.replace(now) {
+        b.profile.present(b.clock >= b.moves_from);
         // A route recorded from a standstill stands first: its frames are not the ride's.
         if b.clock < b.moves_from {
             return;
@@ -629,6 +632,8 @@ pub(super) fn presented() {
             b.longest = (ms, b.route + 1, now.duration_since(b.started).as_secs_f32());
         }
         b.frames.push(ms);
+    } else {
+        b.profile.begin();
     }
 }
 
@@ -1234,6 +1239,7 @@ fn finished(b: &Bench) -> String {
     if let Err(e) = written {
         tracing::warn!(folder = %folder.display(), %e, "benchmark: the result could not be written");
     }
+    b.profile.save(&folder, &when, &b.frames);
     larp_core::i18n::format(
         "bench.note.done",
         &[
@@ -1378,6 +1384,45 @@ mod tests {
         assert!((r.least - 20.0).abs() < 0.01 && (r.most - 100.0).abs() < 0.01);
         assert!((r.median_ms - 10.0).abs() < 0.01 && (r.p99_ms - 50.0).abs() < 0.01);
         assert!(result(&frames[..5]).is_none());
+    }
+
+    #[test]
+    fn saved_profile_follows_the_launchers_curve_across_routes() {
+        let root = std::env::temp_dir().join(format!("larp-profile-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let mut profile = larp_gpu::ride::Profile::default();
+        let mut frames = Vec::new();
+        for ms in [27.3_f32, 29.8] {
+            profile.start();
+            profile.present(false);
+            for _ in 0..800 {
+                profile.present(true);
+                frames.push(ms);
+            }
+        }
+        profile.save(&root, "2026-12-15 08:16:58", &frames);
+        let path = root.join("profiles/2026-12-15_08-16-58.csv");
+        {
+            let csv = std::fs::read_to_string(&path).unwrap();
+            let mut lines = csv.lines();
+            let columns = lines.next().unwrap().split(',').count();
+            let mut counts = std::collections::HashMap::<usize, usize>::new();
+            for row in lines {
+                assert_eq!(row.split(',').count(), columns);
+                let second = row.split(',').nth(1).unwrap().parse().unwrap();
+                *counts.entry(second).or_default() += 1;
+            }
+            assert_eq!(counts.values().sum::<usize>(), frames.len());
+            for line in curve(&frames).lines().skip(1) {
+                let mut fields = line.split(',');
+                let second = fields.next().unwrap().parse::<usize>().unwrap();
+                let fps = fields.next().unwrap().parse::<usize>().unwrap();
+                assert_eq!(counts[&second], fps);
+            }
+            std::fs::remove_file(path).unwrap();
+            std::fs::remove_dir(root.join("profiles")).unwrap();
+        }
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

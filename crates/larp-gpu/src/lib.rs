@@ -35,6 +35,7 @@ mod sparse;
 pub mod cardmem;
 pub mod sysreport;
 mod hitch;
+pub mod ride;
 mod hostmem;
 mod vramtrace;
 mod poolheap;

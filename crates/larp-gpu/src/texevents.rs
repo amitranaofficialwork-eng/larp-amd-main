@@ -4320,9 +4320,11 @@ pub(crate) fn take() -> Option<Drained> {
         match taken {
             Ok(taken) => break taken?,
             Err(unread) => {
+                let mut clock = crate::ride::transfers().then(std::time::Instant::now);
                 for late in &unread {
                     read_late(late, true);
                 }
+                crate::ride::lap(&mut clock, crate::ride::Metric::UnreadUs);
             }
         }
     };

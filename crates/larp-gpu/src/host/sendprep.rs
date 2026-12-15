@@ -243,14 +243,16 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn take(&mut self, summaries: &[Summary]) {
+    fn take(&mut self, summaries: &[Summary], need_reads: bool) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, writes());
-        super::join_ranges(
-            &mut self.read,
-            summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
-        );
+        if need_reads {
+            super::join_ranges(
+                &mut self.read,
+                summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
+            );
+        }
     }
 }
 
@@ -375,6 +377,9 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
     let mut t = 0;
     let mut weight = 0u64;
     let mut prefix = Prefix::default();
+    // Cuts only advance. Once no tail can write title memory, rest_reason
+    // will never consult the prefix's reads again. Its writes still matter.
+    let last_writer = sums.iter().rposition(|s| !s.title_writes.is_empty()).unwrap_or(0);
     let mut covered = 0;
     let mut tries = 0;
     for j in 1..n {
@@ -385,7 +390,7 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
         if weight < targets[t] {
             continue;
         }
-        prefix.take(&sums[covered..j]);
+        prefix.take(&sums[covered..j], j <= last_writer);
         covered = j;
         match rest_reason(&prefix, &sums[j..]) {
             None => {
@@ -632,7 +637,8 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         // Check against this group's actual write ranges, including
         // the card copies that preparation added.
         let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
+        // Keep the reporting check independent of the planner's shortcut.
+        p.take(&call.summaries[call.bounds[g]..end], true);
         let more: Vec<(usize, usize, usize)> = back
             .iter()
             .flat_map(|(s, r)| {
@@ -735,13 +741,24 @@ mod tests {
     }
 
     #[test]
+    fn last_title_writer_blocks_earlier_cuts_but_later_reads_still_check_writes() {
+        let mut sums = [128, 64, 64, 64].map(|weight| Summary { weight, ..Summary::default() });
+        sums[0].reads.push((1, 10, 20, K_REFRESH));
+        sums[1].title_writes.push((19, 21));
+        assert_eq!(cut_bounds(&sums, 3), [0, 2, 4]);
+        sums[1].writes.push((1, 30, 40));
+        sums[3].reads.push((2, 32, 33, K_FILL));
+        assert_eq!(cut_bounds(&sums, 3), [0, 4]);
+    }
+
+    #[test]
     fn rejects_a_cut_with_a_dependency_in_either_direction() {
         let mut prefix = Prefix::default();
         prefix.take(&[Summary {
             reads: vec![(1, 10, 20, K_REFRESH)],
             writes: vec![(1, 30, 40)],
             ..Summary::default()
-        }]);
+        }], true);
         assert_eq!(rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
         let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[write]), Some(CUT_TITLE_WRITE));

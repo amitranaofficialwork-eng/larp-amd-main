@@ -36,6 +36,11 @@
 //!   bytes it reads, so the stripe is queued instead, as today: its copy goes
 //!   with the next cut.
 //!
+//! A later list can still read a stripe after the first consumer finishes.
+//! Until all uses of aliased views can be tracked, only write in place
+//! between completed submissions. The submitter joins earlier writers
+//! before it issues any GPU work, including early uploads.
+//!
 //! Title submissions waiting in submit-ahead's line (or held at a memory
 //! wait) are not counted as in flight, on purpose: none of them is cut yet,
 //! so a write in place before their cut reaches each of them whole, and the
@@ -220,6 +225,24 @@ pub(super) fn post_cut() -> bool {
     CUT.load(Acquire) != EXECUTED.load(Acquire)
 }
 
+fn idle(started: u64, finished: u64, cut: u64, executed: u64) -> bool {
+    started == finished && cut == executed && cut <= finished
+}
+
+/// Under the feed lock. Do not stall the CPU waiting for GPU progress.
+pub(super) fn idle_for_write(bytes: usize) -> bool {
+    let finished = crate::host::finished();
+    if idle(crate::host::started(), finished, CUT.load(Acquire), EXECUTED.load(Acquire)) {
+        return true;
+    }
+    COUNTS[4].fetch_add(1, Relaxed);
+    COUNTS[5].fetch_add(bytes as u64, Relaxed);
+    if crate::ride::transfers() {
+        crate::ride::add(crate::ride::Metric::DirectBusy, 1);
+    }
+    false
+}
+
 /// Heap offsets `[from, to)` (`from < to`): whether they may be written in
 /// place now. Under the feed's lock. Counted.
 pub(super) fn may(from: usize, to: usize) -> bool {
@@ -233,6 +256,9 @@ pub(super) fn may(from: usize, to: usize) -> bool {
     }
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
     let bytes = (to - from) as u64;
+    if verdict == Verdict::CopyPending && crate::ride::transfers() {
+        crate::ride::add(crate::ride::Metric::DirectPending, 1);
+    }
     match verdict {
         Verdict::InPlace => {}
         Verdict::CopyPending => {
@@ -250,6 +276,10 @@ pub(super) fn may(from: usize, to: usize) -> bool {
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
 /// feed's lock.
 pub(super) fn wrote(from: usize, to: usize) {
+    if crate::ride::transfers() {
+        crate::ride::add(crate::ride::Metric::DirectWrites, 1);
+        crate::ride::add(crate::ride::Metric::DirectBytes, (to - from) as u64);
+    }
     COUNTS[0].fetch_add(1, Relaxed);
     COUNTS[1].fetch_add((to - from) as u64, Relaxed);
     if let Some(m) = MARKS.get() {
@@ -370,7 +400,7 @@ pub(super) fn line(frames: f64) {
     tracing::info!(
         "the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame: {:.0} ranges ({:.2} MB); \
          queued instead, a copy into the stripe still pending {:.1} ({:.3} MB), \
-         the stripe seen by a submission in flight {:.1} ({:.3} MB); {:.2} % in place",
+         heap busy {:.1} ({:.3} MB); {:.2} % in place",
         c[0] as f64 / frames,
         c[1] as f64 / 1e6 / frames,
         c[2] as f64 / frames,
@@ -384,6 +414,31 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
+
+    #[test]
+    fn direct_writes_wait_for_later_alias_readers_and_early_submits() {
+        assert!(super::idle(5, 5, 5, 5));
+        // A subsequent list need not have announced a write to this stripe.
+        assert!(may_write(3, 4, 5, 6));
+        assert!(!super::idle(6, 5, 6, 6));
+        assert!(!super::idle(6, 5, 5, 5));
+        assert!(!super::idle(6, 6, 6, 5));
+        assert!(super::idle(6, 6, 6, 6));
+    }
+
+    #[test]
+    fn merged_copy_extension_holds_both_stripes_until_landed() {
+        let marks = Marks::new(2 * SPAN);
+        marks.sent([(0, (2 * SPAN) as u64)].into_iter(), 1);
+        marks.queued(SPAN - 16, SPAN);
+        marks.queued(SPAN, SPAN + 16);
+        for at in [SPAN - 1, SPAN] {
+            assert_eq!(marks.check(at, at + 1, 1, 1), Verdict::CopyPending);
+        }
+        marks.sent([((SPAN - 16) as u64, 32)].into_iter(), 2);
+        assert_eq!(marks.check(0, 2 * SPAN, 1, 2), Verdict::CopyPending);
+        assert_eq!(marks.check(0, 2 * SPAN, 2, 2), Verdict::InPlace);
+    }
 
     #[test]
     fn a_pending_copy_keeps_the_stripe_queued() {
