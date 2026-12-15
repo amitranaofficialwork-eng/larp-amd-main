@@ -152,6 +152,77 @@ Persistent log of benchmark runs, hardware/software configuration, settings, and
 
 ---
 
+## Optimization Pass #2 — 2026-12-15 (Shader Cleanup, Slab Unlock, VRAM & Opt-In DCC/HTILE)
+**Source changes:**
+- `larp-gpu`: [ownedslab.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-gpu/src/ownedslab.rs), [cardmem.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-gpu/src/cardmem.rs), [barriers.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-gpu/src/barriers.rs), [host.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-gpu/src/host.rs), [dlssfg.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-gpu/src/dlssfg.rs), [texture.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-gpu/src/texture.rs), [passrec.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-gpu/src/passrec.rs), [manifest.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-gpu/src/pipeline/manifest.rs)
+- `larp-shader`: [opt.rs](file:///c:/Users/amitk/Downloads/larp-amd-main/crates/larp-shader/src/emit/bitcode/opt.rs)
+
+### Changes Implemented (1:1 Visual Parity Preserved, `wave_lanes = 64`)
+1. **Same-predicate diamond fusion (`thread_same_pred_joins` in `opt.rs`):**
+   - Fuses consecutive `CondBr(c, ...)` hammocks sharing the exact same SSA predicate `c` (`E -> ... -> M -> ... -> J`), remapping `M`'s phis and cloning tiny pure `M` bodies onto the non-empty arms while updating `J`'s incoming phis.
+   - Allows `merge` to deduplicate guarded `createHandleFromHeap` lookups and eliminate redundant branches across sequential guarded regions without hoisting non-uniform handles speculatively.
+2. **Exact IEEE `v_mul_legacy_f32` guard cleanup & bit-level `FAbs` folding (`opt.rs`):**
+   - Constant-folds `dx.op.unary.f32(6 /* FAbs */, Const)` unconditionally via sign-bit mask (`0x7fff_ffff`), keeping `FAbs(FAbs(x))` strict-gated.
+   - Collapses `fcmp oeq/one(FMin(|K|, |x|), ±0.0)` -> `fcmp oeq/one(x, ±0.0)` for finite non-zero `K` (exact across `+0`, `-0`, denorms, `±Inf`, and `NaN`).
+   - Collapses `select(fcmp oeq(x, ±0.0), +0.0, K * x)` -> `K * x` when `K > 0.0` is finite and `x` is a `UiToFp` conversion (guaranteed finite `>= +0.0`).
+3. **Off-lock `ownedslab` heap drops (`ownedslab.rs`, `Vodka-RDNA` `#78` / `larpcity #6276`):**
+   - Releases `SLABS` and `SHARED` mutexes before dropping replaced `ID3D12Heap` objects (`p.gone`), preventing driver `Release()` stalls during buffer placement.
+4. **Opt-in DCC / HTILE `LAYOUT_SHADER_RESOURCE` preservation (`LARP_KEEP_SRV_LAYOUT=1`, `Vodka-RDNA #78`):**
+   - Zero shader-cache invalidation (`RUNTIME_ONLY`). Default off for zero baseline risk; when `LARP_KEEP_SRV_LAYOUT=1` is set in `launcher.ini`, preserves `LAYOUT_SHADER_RESOURCE` on read transitions and brackets in-list copy readers (`dlssfg::dispatched`, `texture::alias`, `passrec`) via `bracket_in_list` / `HostList::layouts_for_read_copy`.
+5. **12 GB OS-Budget VRAM Protection (`cardmem.rs`):**
+   - Adds `card_past_budget` (`used > budget`) to `Pressure::step`, keeping `CARD_OVER_MOST = 2` when only `used > target` while allowing pressure to step gently to `3` (leaving nearest band 3 at `1` instead of `2` and avoiding band 4) if actual OS DXGI VRAM budget is exceeded, helping prevent WDDM PCIe paging collapses on long sessions.
+
+### Offline Verification (`2026-12-15`, Wave64 RX 6750 XT)
+- Unit tests:
+  - `cargo test -p larp-gpu --lib`: **`506 passed; 0 failed; 30 ignored`**
+  - `cargo test -p larp-shader --lib`: **`207 passed; 0 failed; 11 ignored`** (including `every_pass_leaves_what_random_programs_store`)
+- Top-8 shader validation & D3D12 PSO compile (`compare_after.py`, cumulative vs original pre-Pass #1 baseline):
+  - `39f0e9aeb156a61c`: DXIL `113,324 -> 110,272 B`, `lines 15,786 -> 15,561`, `heap 66 -> 39`, `phi 517 -> 475`
+  - `a53a7977fe762268`: DXIL `299,088 -> 286,872 B` (**`-12,216 B`**), `lines 33,401 -> 32,421`, `heap 71 -> 70`, `phi 1,391 -> 1,328`
+  - `3cf39f4495b908d0`: DXIL `36,180 -> 35,272 B`, `lines 4,090 -> 3,954`, `heap 23 -> 21`, `FAbs 176 -> 160`, `FMin 141 -> 131`, `CondBr 74 -> 68`, `phi 269 -> 250`
+  - `e06a21f3cea46973`: DXIL `24,660 -> 24,100 B`, `lines 2,877 -> 2,801`, `heap 21 -> 19`, `FAbs 122 -> 108`, `FMin 92 -> 83`, `CondBr 53 -> 49`, `phi 182 -> 177`
+  - `48426bae580a080c`: DXIL `3,956 -> 3,840 B`, `lines 302 -> 293`
+  - `191ecaed66eea3b1`: DXIL `98,480 -> 93,564 B`, `lines 11,377 -> 10,937`, `phi 601 -> 577`
+  - `19acd330dacc8f32`: DXIL `126,351 -> 116,047 B` (**`-10,304 B`**), `lines 13,662 -> 12,763`, `heap 180 -> 160`, `wrlf 173 -> 149`, `phi 681 -> 613`
+  - `d4f7cbbbf181e452`: DXIL `131,799 -> 122,411 B` (**`-9,388 B`**), `lines 13,159 -> 12,481`, `heap 253 -> 196`, `wrlf 225 -> 163`
+  - All `8 / 8` validated and built D3D12 PSOs (`rc=0`).
+- Full `D:\GTA VI\shaders.rpf` `larp.exe translate --validate`: `26,084` translated of `26,084`; `14,244 / 14,247` VP, **`2,677 / 2,677` compute**, `8,694 / 8,765` mesh validated (`0` new validation failures).
+
+### Results (Route 1, `1080p` Series X, Wave64, `2026-12-15 04:50–04:52 UTC`, `LARP_KEEP_SRV_LAYOUT` unset)
+
+| Run (`UTC`) | Warmth | Duration / Frames | Avg FPS | 1% Low | 0.1% Low | Min / Max FPS | Median ms | P99 ms | Longest Frame |
+|---|---|---|---|---|---|---|---|---|---|
+| `2026-12-15 04:50:23` | 1st run (post-translation cold checks) | `60.2 s` / `2,392` | **`39.75`** | `19.99` | `13.35` | `9.83` / `104.46` | `25.026 ms` | `40.890 ms` | `101.68 ms` (@ `11.54 s`) |
+| `2026-12-15 04:51:28` | 2nd run (warm) | `56.6 s` / `2,116` | **`37.37`** | `23.39` | `18.33` | `17.10` / `298.09` | `26.541 ms` | `38.647 ms` | `58.47 ms` (@ `34.45 s`) |
+| `2026-12-15 04:52:33` | 3rd run (warm) | `56.6 s` / `2,138` | **`37.75`** | `23.65` | `20.83` | `18.02` / `172.88` | `26.300 ms` | `38.916 ms` | `55.50 ms` (@ `51.07 s`) |
+| **Launcher 3-Run Avg** | — | `3` runs | **`38.3`** | `22.3` | `17.5` | — | — | — | — |
+
+### Telemetry & Verdict (`play.log`): **STABLE (`exit 0`, `refused = 0`), FPS STILL FLAT (~Baseline)**
+* **Stability & VRAM:** `exit 0`, **`0` dropped draws**, `no_room = 0`, `refused = 0`, `level = 0` throughout (`budget_mb = 10,538–10,543 MB`, `target_mb = 10,209–10,214 MB`, peak `card_mb = 9,505 MB` vs `9,677 MB` in Baseline #1). `PC memory the driver counts for the card = 1.1 GB`; commit reached **`42.1 of 43.4 GB`**.
+* **Pipeline & Submission Metrics:** Warm GPU occupancy `93%–97%` (`6,005–7,402` draws/frame, `4.2–6.2 ms` CPU preparing, `0.0 ms` waiting for GPU). Run 3 still saw 2 minor pipeline waits (`48.9 ms` across 3 waits + `9.0 ms`, longest `26.7 ms` — `2,690 + 12` graphics / `1,399` compute pipelines alive).
+* **FPS comparison vs Baseline #1 (`38.31` warm / `25.870 ms` median) & Pass #1 (`37.65–37.77` warm / `26.31–26.36 ms`):**
+  * Warm Runs 2–3 (`37.37–37.75 fps`, `26.30–26.54 ms` median) landed flat against Pass #1 and `~0.5–0.9 fps` below Baseline #1 (`~2–3%` run-to-run variance).
+  * **Why FPS hasn't jumped yet:**
+    1. `LARP_KEEP_SRV_LAYOUT=1` (DCC/HTILE compression) was **not** enabled during this run (`launcher.ini` only has `LARP_NO_MODS=1; LARP_DISPLAY_SIZE=1920x1080`).
+    2. In `3cf39f4495b908d0` + `e06a21f3cea46973`, Pass #2 eliminated `2` redundant `createHandleFromHeap` calls per shader (`23 -> 21`, `21 -> 19`), leaving the main **`10x` `%301` (`%290` `NonUniform` handle)** guarded chain untouched.
+    3. The two biggest external GPU opportunities — **`LARP_CONSTANT_ROOT_SRV` / `larpcity #6874` (`-6.31 ms/f` reported upstream)** and **barrier / copy-bandwidth reductions (`LARP_KEEP_SRV_LAYOUT=1` on RDNA 2)** — were not yet active.
+* **Run 4B (`larp.exe` Pass #2 + `LARP_KEEP_SRV_LAYOUT=1`, `2026-12-15 05:00–05:02 UTC`):**
+
+| Run (`UTC`) | Warmth | Duration / Frames | Avg FPS | 1% Low | 0.1% Low | Min / Max FPS | Median ms | P99 ms | Longest Frame |
+|---|---|---|---|---|---|---|---|---|---|
+| `2026-12-15 05:00:07` | 1st run (world load) | `60.2 s` / `2,398` | **`39.87`** | `19.30` | `12.60` | `10.09` / `265.73` | `24.981 ms` | `40.434 ms` | — |
+| `2026-12-15 05:01:13` | 2nd run (warm) | `56.6 s` / `2,132` | **`37.65`** | `24.23` | `20.37` | `18.74` / `76.09` | `26.411 ms` | `38.929 ms` | `53.36 ms` (@ `30.21 s`) |
+| `2026-12-15 05:02:18` | 3rd run (warm) | `56.6 s` / `2,112` | **`37.31`** | **`24.67`** | **`21.56`** | `19.77` / `75.28` | `26.613 ms` | `38.253 ms` | `50.59 ms` (@ `28.30 s`) |
+| **Launcher 3-Run Avg** | — | `3` runs | **`38.3`** | **`22.7`** | **`18.2`** | — | — | — | — |
+
+* **Run 4B (`LARP_KEEP_SRV_LAYOUT=1`) Verdict:**
+  * **Avg FPS:** Flat (`38.3` avg; `37.31–37.65` warm vs `37.37–37.75` without flag — within noise). Preserving `LAYOUT_SHADER_RESOURCE` (`DCC/HTILE` hints on RDNA 2) did not unlock higher average GPU throughput in this workload.
+  * **Frametime Stability & Lows:** Clean `exit 0`, `0` dropped draws, `0.0 ms` pipeline waits during Runs 2–3, `no_room = 0`, `refused = 0` (`card_mb = 9,677 MB < 10,206 MB` target, `PC memory = 1.0 GB`). Warm `1%` (`24.23–24.67` vs `23.39–23.65`) and `0.1%` (`20.37–21.56` vs `18.33–20.83`) lows plus worst warm frame spikes (`50.59–53.36 ms` vs `55.50–58.47 ms`) were slightly cleaner than Run 4A.
+
+  * **Reminder (`LARP_KEEP_SRV_LAYOUT=1`):** Kept enabled in `launcher.ini` (`advanced`) for now due to steadier frametime lows; **remove `; LARP_KEEP_SRV_LAYOUT=1` from `launcher.ini` if any visual glitch (stale/missing aliased textures or artifacts) appears or when reverting to default safety** (earlier-list `texture::alias` copies are skipped while active).
+
+---
+
 ## Pending Changes for Next Runs
 - [x] Set Windows virtual memory / page file to **System managed**
 - [x] Keep RAM at `5200 MT/s` (BIOS won't boot at `5600 MT/s`)
@@ -160,4 +231,5 @@ Persistent log of benchmark runs, hardware/software configuration, settings, and
 - [x] **Run 3 (`diagnostics` `larp.exe` + `GPU_TIMING=1`):** Captured full Route 1 per-shader GPU timing breakdown on RX 6750 XT (`48426bae580a080c`, `3cf39f4495b908d0`, `e06a21f3cea46973`, `191ecaed66eea3b1`, `39f0e9aeb156a61c`, RT VBuffer passes)
 - [x] **Restore normal release `larp.exe` & clean `launcher.ini`** (`x`, `hdr = on`, `advanced = NO_MODS=1; DISPLAY_SIZE=1920x1080`)
 - [x] **Optimization Pass #1 implemented, fixed & benchmarked** (`crates/larp-shader/src/emit/bitcode/opt.rs` -> `E:\Archives\larp-amd-4.7.3 - Amit\bin\larp.exe`, stable `39.12 / 37.77 / 37.65 fps`)
-- [ ] **Optimization Pass #2 (High-Impact GPU Targets):** Profile/optimize `48426bae580a080c` (`CSGenerateHairIB`), `3cf39f4495b908d0` / `e06a21f3cea46973` (`CSComputeSkinning*`), `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades` replacement), `title barriers` (`barriers.rs`), and `LARP_STREAM_AUTO` / VRAM pressure (`no_room = 3` at `9.6 GB` budget)
+- [x] **Optimization Pass #2 implemented, deployed & benchmarked (Run 4A & Run 4B)** (`larp.exe` `7EDD057F...`: `38.3` avg both default & `LARP_KEEP_SRV_LAYOUT=1`, Run 4B best warm lows `24.67` / `21.56`, `0` crashes, `no_room = 0`, `refused = 0`)
+- [ ] **Pass #3 (High-Impact GPU Gains — Next):** Port `larpcity/larp #6874` (`constant-root-srv` / `root-srv-2-list-words`, `-6.31 ms/f` reported by upstream), `#6758` (`pager.rs` warm LIFO committed block pool), `#6796` (piece-wise upload arena & texevent recycling), `#6803` (`1080p` native line scaling), and deep optimization of `3cf39f4495b908d0` (`%301` 10x `NonUniform` handle) + `48426bae580a080c` (`CSGenerateHairIB`)!
