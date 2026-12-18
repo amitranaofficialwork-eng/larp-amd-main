@@ -819,8 +819,9 @@ impl Wanted<'_> {
             };
             if record.len() < need {
                 if record.capacity() < need {
-                    record.reserve(need - record.capacity());
+                    record.reserve(need - record.len());
                 }
+                debug_assert!(record.capacity() >= need);
                 // SAFETY: the next call reads exactly `need` bytes from disk
                 // into `record[..need]` before any read of those bytes. On a
                 // read failure, `read == false` short-circuits all content

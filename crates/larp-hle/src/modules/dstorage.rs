@@ -1469,8 +1469,9 @@ impl ScratchBuf {
     fn take_for_write(slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>, len: usize) -> Self {
         let mut buf = slot.with(Cell::take);
         if buf.capacity() < len {
-            buf.reserve(len - buf.capacity());
+            buf.reserve(len - buf.len());
         }
+        debug_assert!(buf.capacity() >= len);
         // SAFETY: every call site writes the full exposed slice before reading
         // from it (file reads/inflate into the whole slice, then optional
         // truncation to produced bytes).
