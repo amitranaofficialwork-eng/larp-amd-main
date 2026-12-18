@@ -16,6 +16,21 @@ pub(super) enum Plan {
     Spans(Vec<CopySpan>),
 }
 
+impl Drop for Plan {
+    fn drop(&mut self) {
+        if let Self::Spans(spans) = self
+            && spans.capacity() <= super::COPY_SCRATCH_LIMIT
+        {
+            spans.clear();
+            super::COPY_SCRATCH.with_borrow_mut(|scratch| {
+                if spans.capacity() > scratch.spans.capacity() {
+                    scratch.spans = std::mem::take(spans);
+                }
+            });
+        }
+    }
+}
+
 /// The common case is grouped by destination, with increasing offsets.
 fn linear(n: usize, upload: &impl Fn(usize) -> Upload) -> bool {
     let mut previous = None;
@@ -125,6 +140,90 @@ fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sorted_disjoint_destinations_reuse_scratch_without_heap_work() {
+        use super::super::{COPY_SCRATCH, COPY_SCRATCH_LIMIT, CopyScratch};
+        COPY_SCRATCH.set(CopyScratch::default());
+        let info = |i: usize| Upload {
+            to: i % 3, from: i, at: ((63 - i) * 4) as u64, offset: 0, len: 4, class: 0,
+        };
+        let run = || {
+            let plan = prepare(64, info);
+            assert!(matches!(plan, Plan::Spans(_)));
+            let mut count = 0;
+            let mut last = None;
+            plan.emit(info, |i, at, offset, len| {
+                let c = info(i);
+                assert!(last.is_none_or(|key| key < (c.to, at)));
+                assert_eq!((at, offset, len), (c.at, 0, 4));
+                last = Some((c.to, at));
+                count += 1;
+            });
+            assert_eq!(count, 64);
+            drop(plan);
+            COPY_SCRATCH.with_borrow(|scratch| {
+                assert!(scratch.starts.is_empty() && scratch.spans.is_empty());
+                assert!(scratch.starts.capacity() >= 64 && scratch.spans.capacity() >= 64);
+                assert_eq!(scratch.active.capacity(), 0);
+                (scratch.starts.as_ptr(), scratch.spans.as_ptr())
+            })
+        };
+        assert_eq!(run(), run());
+        // A plan held across another preparation keeps exclusive ownership.
+        let outer = prepare(64, info);
+        run();
+        let mut count = 0;
+        outer.emit(info, |_, _, _, _| count += 1);
+        assert_eq!(count, 64);
+        drop(outer);
+        drop(prepare(COPY_SCRATCH_LIMIT + 1, |i| Upload {
+            to: 0, from: i, at: 0, offset: 0, len: 1, class: 0,
+        }));
+        COPY_SCRATCH.with_borrow(|s| {
+            assert!(s.starts.capacity() <= COPY_SCRATCH_LIMIT);
+            assert!(s.active.capacity() <= COPY_SCRATCH_LIMIT);
+            assert!(s.spans.capacity() <= COPY_SCRATCH_LIMIT);
+        });
+    }
+
+    #[test]
+    fn mixed_plans_match_sequential_writes_byte_for_byte() {
+        let mut seed = 0x576a_113d_u32;
+        let mut next = |limit: u32| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) % limit
+        };
+        for n in (0..96).cycle().take(1024) {
+            let mut expected = [[None; 96]; 10];
+            let mut uploads = Vec::new();
+            for _ in 0..n {
+                let c = Upload {
+                    to: next(10) as usize, from: next(4) as usize, at: u64::from(next(80)),
+                    offset: u64::from(next(128)), len: u64::from(next(17)), class: next(4) as usize,
+                };
+                for j in 0..c.len {
+                    expected[c.to][(c.at + j) as usize] = Some((c.from, c.offset + j, c.class));
+                }
+                uploads.push(c);
+            }
+            let info = |i: usize| {
+                let c = &uploads[i];
+                Upload { to: c.to, from: c.from, at: c.at, offset: c.offset, len: c.len, class: c.class }
+            };
+            let plan = prepare(n, info);
+            let mut actual = [[None; 96]; 10];
+            plan.emit(info, |i, at, offset, len| {
+                let c = info(i);
+                assert_ne!(len, 0);
+                for j in 0..len {
+                    let slot = &mut actual[c.to][(at + j) as usize];
+                    assert!(slot.replace((c.from, offset + j, c.class)).is_none());
+                }
+            });
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn direct_uploads_fold_only_matching_adjacent_ranges() {

@@ -74,3 +74,27 @@ python -B -m unittest discover -s tools -p 'test_*.py'
 [The analyzer](tools/pass11_offline.py) reads 11 named archives, skips ride 1 and excludes the crashed TakeSplit session. It checks each archived executable directly because the diagnostic folders' text hash still names 8.4. [Ride checks](tools/compare_rides.py) verify timestamps, route, picture and frame counts. The historical 7G and Final84 rows above come from their separate archived results.
 
 The first five diagnostics used `A2B8944C`. NoDirect, NoGpuUp and NoCoalesce successively disable heap direct writes, fed GPU upload and heap coalescing. The last switch differs from graphics helper batching. ObjDirect changes object writes against Control. Compare PiecesSplit and PiecesFirst only with each other on `5D3B8921`. Each diagnostic has only two warm rides and memory headroom varied. None measured 10C.
+
+## Pass 11 offline implementation
+
+**Offline build `F66E8AA8`.** The [Pass 11 package](dist/pass11/pass11-offline-F66E8AA8.zip) bundles the isolated release candidate built in `target/pass11/build`. Installed 8.4 at `E:\Archives\larp-amd-4.7.3 - Amit\bin\larp.exe` remains untouched (`FE719C73177FC8C875FB45FEB17FAD36CF97DA479AE274FB02F580533B07225A`), and no GPU benchmark was run.
+
+| Pass 11 artifact | SHA-256 |
+| --- | --- |
+| ZIP (`pass11-offline-F66E8AA8.zip`) | `C9468FB453B8FB7C9F187EF5BDBBF776DE28F626674179E3B87BA4E74FA5CDF8` |
+| Executable (`bin/larp.exe`) | `F66E8AA81304558C59112AE4F226C4550EEF996187ACDB860128D0ED58C15D41` |
+| Symbols (`symbols/larp.pdb`) | `69243FF5BE16F98B2D9E3D2963667A951C8BEC25AF8639364E12B79808939398` |
+
+**Changes implemented (copy ordering, fence signals, waits, barriers, and retirements preserved):**
+
+- **Submission helper reuse ([`host.rs`](crates/larp-gpu/src/host.rs#L7333)):** Added thread-local `SUBMIT_HELPERS` (`PreludeSends::recycle`) to retain cleared helper `lists` and `mips_sent` allocations up to capacity 4,096 without holding COM references, moved `send_groups` `marks` to `SmallVec<[u64; 8]>`, and changed `lists.reserve` after `lists.clear()` to `lists.reserve(2 * runs.len())`.
+- **Copy-planner buffer reuse & sorted-disjoint fast path ([`host.rs`](crates/larp-gpu/src/host.rs#L434), [`copy_stream.rs`](crates/larp-gpu/src/host/copy_stream.rs#L19)):** Added thread-local `COPY_SCRATCH` (`CopyScratch` storing `starts`, `active`, and `spans` up to `COPY_SCRATCH_LIMIT = 8192`) with `Plan::drop` returning `spans` capacity across preparations, plus a sorted-disjoint per-buffer fast path in `copy_spans`.
+- **Opt-in submission/copy profiling ([`ride.rs`](crates/larp-gpu/src/ride.rs#L120), [`host.rs`](crates/larp-gpu/src/host.rs#L8221)):** Added `LARP_BENCH_PROFILE=submit` (`Mode::Submit`) separating texture event unbinds/mirrors/remakes (counts and microseconds), early vs late heap drains, copy planner path/timing, copy batch flush reasons (`Signal`, `Tiles`, `Scatter`, `Rollover`), copy fence check/wait counts, and `send_groups` executes/reused marks.
+
+**Offline verification (after final code edit):**
+
+- `.\tools\test_pass10_offline.ps1 -Pass11 -Release -StressRuns 10`: `41 passed; 0 failed` (`544 filtered out`) on run 1, plus `9` repeat runs (`3 passed; 0 failed` each on deferred view recording, pending pieces concurrent drains, and 1,024 randomized mixed copy plans).
+- `.\tools\test_pass10_offline.ps1 -Pass11` (debug): `41 passed; 0 failed` (`544 filtered out`).
+- `cargo check --offline --locked -p larp-gpu --features diagnostics --target-dir target/pass11/build`: exit `0`.
+- `cargo test --offline --locked -p larp-shader -p larp-formats --target-dir target/pass11/build`: `larp-formats` `58 passed; 6 ignored` + `1 passed`; `larp-shader` `219 passed; 11 ignored` + `2` (`gfx10_decode`) + `4` (`scalar_scc`), `0 failed`.
+- `python -B -m unittest discover -s tools -p 'test_*.py' -v`: `25 passed; 0 failed`.

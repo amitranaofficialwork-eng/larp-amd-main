@@ -381,6 +381,8 @@ pub(crate) struct Shader {
     op_decls: std::collections::HashMap<String, V>,
     pub t: Types,
     pub pixel: bool,
+    /// A non-pixel descriptor handle was wrapped with `waveReadLaneFirst` as an AMD guard.
+    first_lane_guarded: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -484,6 +486,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            first_lane_guarded: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -803,25 +806,38 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        self.heap_handle_guarded(block, index, sampler, nonuniform, false, props)
+    }
+
+    /// [`Self::heap_handle`] with `force_first_lane` allowing non-pixel stages on AMD to
+    /// scalarize a provably wave-uniform index inside a divergent block (`!all_lanes`).
+    pub(super) fn heap_handle_guarded(
+        &mut self,
+        block: usize,
+        index: V,
+        sampler: bool,
+        nonuniform: bool,
+        force_first_lane: bool,
+        props: (u32, u32),
+    ) -> V {
         // On AMD RDNA 2 under Windows (`super::lower::heap_first_lane`): in a pixel program, an
         // index without the non-uniform mark is read as one value for the wave first, ahead of
         // the clamps below, so the driver makes the handle from a scalar (a tester's
         // measurements on an RX 6750 XT: the pixel programs drawn with the indirect mesh draws
-        // that faulted; nothing for a constant). Other programs are left as they are: there such
-        // an index is often a lane's own (a compute program's thread), and the first lane's value
-        // gave the other lanes a wrong view (compute 3e28ebd6128bd351 faulted on an RX 6650 XT,
-        // issue #13); marking those non-uniform instead made AMD's shader compiler crash on an
-        // RX 7800 XT while the pipelines were made.
-        // Programs named in `heap_nonuniform_programs` (RDNA 2: two compute programs whose lanes
-        // hold different indices without the mark) have every non-constant index marked.
+        // that faulted; nothing for a constant). For non-pixel stages, divergent control-flow
+        // wave-uniform handles pass `force_first_lane = true` (`amd_heap_guard`), and handles
+        // whose index is not provably wave-uniform pass `nonuniform = true`.
         let nonuniform = nonuniform
             || (!matches!(index, V::Const(_)) && super::lower::heap_nonuniform_here());
-        let index = if super::lower::heap_first_lane()
-            && self.pixel
+        let wrapped_first_lane = super::lower::heap_first_lane()
+            && (self.pixel || force_first_lane)
             && !nonuniform
             && !matches!(index, V::Const(_))
-            && !super::lower::in_lane_pairs()
-        {
+            && !super::lower::in_lane_pairs();
+        if wrapped_first_lane {
+            self.first_lane_guarded = true;
+        }
+        let index = if wrapped_first_lane {
             self.flags |= flags::WAVE_OPS;
             let i32t = self.t.i32;
             self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[index])
@@ -947,7 +963,7 @@ impl Shader {
         // On an AMD host the first-lane reads ahead of heap handles and the handles' non-uniform
         // marks are a driver workaround: the clean-up leaves them as the lowering made them.
         let amd_heap_forms = super::lower::heap_first_lane();
-        self.m.set_keep_first_lane(amd_heap_forms && self.pixel);
+        self.m.set_keep_first_lane(amd_heap_forms && (self.pixel || self.first_lane_guarded));
         self.m.set_keep_non_uniform(amd_heap_forms);
         let strict_outputs: Vec<u32> = self
             .outputs

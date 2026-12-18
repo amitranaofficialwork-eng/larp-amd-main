@@ -3248,7 +3248,7 @@ pub fn defer_pixel_discards() -> bool {
 /// none of these keeps the default. Marking every index of non-pixel programs made amdxc64 crash
 /// on an RX 7800 XT, so it stays a short list.
 pub fn heap_nonuniform_programs() -> Vec<u64> {
-    const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351];
+    const RDNA2: &[u64] = &[0x3e28_ebd6_128b_d351, 0x3e7c_51f5_a390_d0f0];
     let host = || {
         if HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
             && HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
@@ -10976,9 +10976,15 @@ impl<'a> Lower<'a> {
                 // A waterfall loop's load at the first lane's offset reads
                 // each lane's own entry (see `resource::Waterfall`).
                 let per_lane = self.x.res.waterfall.loads.contains(load);
-                let h = self
-                    .s
-                    .heap_handle(self.cur, index, sampler, per_lane, props);
+                let first_lane = !per_lane && self.amd_heap_first_lane(src);
+                let h = self.s.heap_handle_guarded(
+                    self.cur,
+                    index,
+                    sampler,
+                    per_lane,
+                    first_lane,
+                    props,
+                );
                 self.handles.insert(key, h);
                 Ok(h)
             }
@@ -11048,15 +11054,21 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let per_lane = self.split_join(src)?;
+                let first_lane = !per_lane && self.amd_heap_first_lane(src);
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
                 let phi = self.listed(src, phi, sampler, props);
-                Ok(self.s.heap_handle(self.cur, phi, sampler, per_lane, props))
+                Ok(self
+                    .s
+                    .heap_handle_guarded(self.cur, phi, sampler, per_lane, first_lane, props))
             }
             Source::Select { scc, args } => {
                 let per_lane = self.split_join(src)?;
+                let first_lane = !per_lane && self.amd_heap_first_lane(src);
                 let index = self.select_index(*scc, args, sampler)?;
                 let index = self.listed(src, index, sampler, props);
-                Ok(self.s.heap_handle(self.cur, index, sampler, per_lane, props))
+                Ok(self
+                    .s
+                    .heap_handle_guarded(self.cur, index, sampler, per_lane, first_lane, props))
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -11224,6 +11236,27 @@ impl<'a> Lower<'a> {
             Source::Constant(_) => true,
             _ => false,
         })
+    }
+
+    /// Whether a non-pixel uniform descriptor inside a divergent block (`!all_lanes`)
+    /// should be scalarized with `waveReadLaneFirst` on AMD (`heap_first_lane`).
+    /// Non-wave-uniform indices are left alone because marking them non-uniform
+    /// crashes `amdxc64.dll` during pipeline compilation on several compute/vertex PSOs.
+    fn amd_heap_first_lane(&self, src: &Source) -> bool {
+        if matches!(self.x.native.io, StageIo::Ps { .. }) || !heap_first_lane() {
+            return false;
+        }
+        let is_wu = self
+            .shared
+            .uniform_joins(self.x)
+            .is_some_and(|u| self.leaves_wave_uniform(src, u));
+        if !is_wu {
+            return false;
+        }
+        let all_lanes = self
+            .whole_blocks()
+            .is_some_and(|w| w.get(self.cur_ir).copied().unwrap_or(false));
+        !all_lanes
     }
 
     /// The heap slot of the view handle with `props` that `index`, the
@@ -11430,7 +11463,10 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.i32(0);
         let (in_heap, slot, offset) = self.in_heap(entry);
         let at = self.s.m.select(c, in_heap, offset, zero);
-        let h = self.s.heap_handle(c, slot, false, per_lane, (11, 0));
+        let first_lane = !per_lane && self.amd_heap_first_lane(src);
+        let h = self
+            .s
+            .heap_handle_guarded(c, slot, false, per_lane, first_lane, (11, 0));
         if let Source::Loaded { load, first } = src {
             self.constants.insert((c, *load, *first), (h, at));
         }
@@ -15844,7 +15880,10 @@ impl<'a> Lower<'a> {
         let offset = self.s.m.i32(6 * 32);
         let address = self.s.m.bin(self.cur, Bin::Add, base, offset);
         let index = self.heap_slot(RootType::Table, address, false);
-        let handle = self.s.heap_handle(self.cur, index, false, false, (2, 0x405));
+        let first_lane = self.amd_heap_first_lane(radiance);
+        let handle = self
+            .s
+            .heap_handle_guarded(self.cur, index, false, false, first_lane, (2, 0x405));
         args[0] = handle;
         let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![self.s.t.i32; 5]);
         let result = self.s.op(self.cur, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);

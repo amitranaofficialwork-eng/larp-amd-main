@@ -7,6 +7,7 @@ use std::time::Instant;
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRANSFERS: AtomicBool = AtomicBool::new(false);
 static PIECES: AtomicBool = AtomicBool::new(false);
+static SUBMIT: AtomicBool = AtomicBool::new(false);
 
 macro_rules! metrics {
     ($($key:ident),+ $(,)?) => {
@@ -116,6 +117,26 @@ metrics!(
     PiecesInvalidateNs,
     PiecesRoomWaits,
     PiecesRoomTimeouts,
+    EventUnbinds,
+    EventMirrors,
+    EventRemakes,
+    EventUnbindUs,
+    EventMirrorUs,
+    EventRemakeUs,
+    EarlyHeapDrains,
+    LateHeapDrains,
+    CopyDirectPlans,
+    CopySpanPlans,
+    CopyPlanUs,
+    CopyFlushSignal,
+    CopyFlushTiles,
+    CopyFlushScatter,
+    CopyFlushRollover,
+    CopyFenceCurrent,
+    CopyFenceComplete,
+    CopyFenceWait,
+    GroupExecutes,
+    GroupReusedMarks,
 );
 use Metric::*;
 type Counts = [u64; NAMES.len()];
@@ -130,6 +151,18 @@ pub(crate) fn active() -> bool {
 #[inline]
 pub(crate) fn transfers() -> bool {
     TRANSFERS.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn submit_profiling() -> bool {
+    SUBMIT.load(Relaxed)
+}
+
+#[inline]
+pub(crate) fn submit_count(key: Metric) {
+    if submit_profiling() {
+        add(key, 1);
+    }
 }
 
 /// Only the dedicated transfer profile reads clocks on producer threads.
@@ -187,6 +220,7 @@ fn take() -> Counts {
 enum Mode {
     Heap,
     Pieces,
+    Submit,
     Full,
 }
 
@@ -199,7 +233,8 @@ pub struct Profile {
 
 impl Profile {
     /// Called before the first interval of each route, including its lead-in.
-    /// LARP_BENCH_PROFILE=heap (transfers), pieces (also time STATE), or 1 (full).
+    /// LARP_BENCH_PROFILE=heap (transfers), pieces (also time STATE),
+    /// submit (also profile submission and copy stages), or 1 (full).
     pub fn begin(&mut self) {
         let Ok(value) = std::env::var("LARP_BENCH_PROFILE") else {
             return;
@@ -207,6 +242,7 @@ impl Profile {
         match value.trim().to_ascii_lowercase().as_str() {
             "heap" => self.start_mode(Mode::Heap),
             "pieces" => self.start_mode(Mode::Pieces),
+            "submit" => self.start_mode(Mode::Submit),
             "1" | "on" | "true" => self.start(),
             _ => {}
         }
@@ -225,6 +261,7 @@ impl Profile {
         self.transfers_only = mode != Mode::Full;
         take();
         PIECES.store(mode == Mode::Pieces, Relaxed);
+        SUBMIT.store(mode == Mode::Submit, Relaxed);
         TRANSFERS.store(true, Relaxed);
         ACTIVE.store(!self.transfers_only, Relaxed);
     }
@@ -247,6 +284,7 @@ impl Profile {
         ACTIVE.store(false, Relaxed);
         TRANSFERS.store(false, Relaxed);
         let pieces = PIECES.swap(false, Relaxed);
+        SUBMIT.store(false, Relaxed);
         if self.samples.len() != frames.len() {
             tracing::warn!(
                 samples = self.samples.len(),
@@ -402,7 +440,21 @@ fn lead_in_is_discarded_and_cancelling_stops_sampling() {
     let mut profile = Profile::default();
     profile.start_mode(Mode::Heap);
     assert!(transfers() && !active() && !pieces_profiling());
+    assert!(!submit_profiling());
+    submit_count(CopyFlushTiles);
+    profile.start_mode(Mode::Submit);
+    assert!(transfers() && submit_profiling() && !active() && !pieces_profiling());
+    submit_count(CopyFlushTiles);
+    profile.present(false);
+    submit_count(CopyFlushSignal);
+    profile.present(true);
+    assert_eq!(profile.samples[0][CopyFlushTiles as usize], 0);
+    assert_eq!(profile.samples[0][CopyFlushSignal as usize], 1);
+    drop(profile);
+    assert!(!submit_profiling());
+    let mut profile = Profile::default();
     profile.start_mode(Mode::Pieces);
+    assert!(!submit_profiling());
     assert!(transfers());
     assert!(!active());
     assert!(PIECES.load(Relaxed));
@@ -444,6 +496,7 @@ impl Drop for Profile {
             ACTIVE.store(false, Relaxed);
             TRANSFERS.store(false, Relaxed);
             PIECES.store(false, Relaxed);
+            SUBMIT.store(false, Relaxed);
         }
     }
 }

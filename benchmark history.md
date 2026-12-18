@@ -2,6 +2,67 @@
 
 > **17 December 2026.** Reference is Series X, 1920×1080 TAAU, 60 FPS cap and FG off. Keep it separate from Play, constrained-budget runs and GPU profiling.
 
+## Pass 12 · 8.4 Gameplay crash (`1440p Refined Balanced`) · 17 December 2026
+
+**Observed GPU device hung (`0x887A0006`, exit `-2005270523`) on `8.4 FE719C73` during `1440p` gameplay.** Snapshot archived in `target/incident-20261217-2303-play84`.
+
+| Field | Observed value |
+|---|---|
+| Session & Settings | `2026-12-17 17:20:04–17:33:56 UTC` (`~14 min`), Series X `2560x1440` FSR Balanced, `30 FPS` cap, `VSYNC=1`, `EVEN_PACING=1`, `ANISOTROPY=16`, `CARD_BUDGET_MB=10240`, `HEAP_DIRECT=1` |
+| Memory state before fault | Sustained `level=4` (`17:30:41`–`17:33:43`) -> `level=3`; `card_mb = 8,962–9,359` vs `target_mb = 9,383` (`system_budget_mb = 9,686`); `moved = 5,139` (`919 MiB` compacted), `dropped = 5,473`, `no_room = 197`, peak interval refusals `1,741,905` |
+| DRED & Fault | `page fault at 0x423241000` (between host copies `0x415350000` and `0x42fe40000`); `10` submissions in flight (`265305`–`265315`); breadcrumbs completed through `Some(63)` / `3/3 None`, stopped at `list 64` `0/11` `[compute 3e7c51f5a390d0f0]` |
+
+- **Root gaps in `8.4 FE719C73`:** `8.4` predates the verified `Pass 10A` deferred-recording lifetime fix (`list/thin.rs` descriptor snapshots pinning target/clear resources until translation, `draw.rs` reuse allocation checks, `host.rs` removal check before `FINISHED`) and `Pass 10C` upload reservation fix (`pieces/pending.rs`). Under `1440p` `level=4` compaction churn (`5,139` moves / `no_room=197`), unpinned deferred release or stale state is a direct fault hazard. Deploying the clean `10A + 10C + 11 + keep_shown_owned` build (`mirror_pool` reverted).
+
+## Pass 11 · Ref11_F66E · 17 December 2026
+
+**Clean completion, no measurable throughput win over 8.4 (`FE719C73`).** Archived in `profiles-7c/Ref11_F66E`. Built from the combined 10A + 10C + Pass 11 workspace (`F66E8AA81304558C59112AE4F226C4550EEF996187ACDB860128D0ED58C15D41`), launched from the GUI Benchmark tab (`route = all`, Series X 1920×1080 TAAU, 60 cap, FG off, `NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1`, `hdr = on`, driver `32.0.21045.35002`, `0` shader rebuild). Ride 1 (cold `14:58:35`) logged `37.65 FPS` (`20.59 / 14.70` lows, `42.648 ms` P99, `camera_off_most = 6,616.77 m`) and is excluded from the warm comparison below.
+
+| Session | Build | Warm rides | Warm FPS | 1% low | 0.1% low | P99 ms | Slow sec /112 | `26–31s` slow /12 | Host `prep_ms` | Headroom MiB | Refusal deltas |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Final84_A` | `FE719C73` | 2 | 35.425 | 24.035 | 21.290 | 38.784 | 12 | 4 | 4.660 | 637 | 7,261 |
+| `Final84_S` | `FE719C73` | 2 | 36.060 | 24.395 | 21.580 | 38.141 | 10 | 7 | 4.820 | 666 | 3,729 |
+| `Final84_A2` | `FE719C73` | 2 | 34.720 | 23.575 | 21.775 | 40.384 | 12 | 5 | 5.080 | 616 | 14,376 |
+| `Final84_S2` | `FE719C73` | 2 | 34.070 | 22.040 | 16.980 | 40.947 | 18 | 7 | 5.175 | 501 | 11,397 |
+| `Ref10_HD1_A1` | `FE719C73` | 2 | 35.830 | 23.965 | 21.725 | 38.834 | 12 | 8 | 4.595 | 815 | 8,048 |
+| `Ref10_HD1_A2` | `FE719C73` | 2 | 34.775 | 22.700 | 19.145 | 40.476 | 14 | 8 | 4.745 | 897 | 13,613 |
+| **`Ref11_F66E`** | **`F66E8AA8`** | **2** (`34.61 / 34.64`) | **34.625** | **22.930** | **19.645** | **40.584** | **16** | **11** | **4.975** | **686** (`peak 9,499`) | **6,164** |
+
+- **Notes:** Both warm rides (`14:59:41` and `15:00:47`) kept `camera_off_most = 0.0`, `level = 0`, and exited cleanly with `no_room = 1` once during warmup and `<= 9.4 ms` pipeline waits (`1.6 / 9.4 / 9.3 ms`). `draws_per_frame` averaged `7,571.85` (vs `7,187–7,538` across 8.4 sessions).
+- **Conclusion:** Small helper/scratch reuse did not beat the `~34.1–36.1 FPS` 8.4 Reference variance, and seconds `26–31` still spiked (`11/12` seconds `>= 42 ms`). Next step: either capture `BENCH_PROFILE=submit` on `F66E8AA8` to measure exact event drain / copy flush / fence-wait breakdown in seconds `26–31`, or roll back to 8.4 `FE719C73` via `bin\larp.pass84-FE719C73.exe.bak`.
+
+### Diag11_Submit (`LARP_BENCH_PROFILE=submit` on `F66E8AA8`)
+
+| Profile (`4,038` warm frames) | Warm FPS | 1% / 0.1% low | P99 ms | `PrepUs` | `EventMirrors` / `Us` | `MipCopyRecordUs` | `SmallSendUs` | `CopyFlushSignal` / `Wait` | `between lists` (not sent / copy) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`Diag11_Submit`** (all warm) | 35.660 | 23.96 / 21.53 | 39.349 | 4,677 | 208.1 / 603.5 | 282.9 (`256` reg) | 1,600.0 | 17.57 / 10.13 | 4.311 ms (`2.389` / `0.907`) |
+| **Slow `26–31s` `>=42 ms`** (`11` frames) | — | — | — | 9,677 | 806.4 / 2,391.5 (`10,248` max) | 1,636.8 (`1,490` reg) | 2,273.4 (`21,588` max) | 19.55 / 11.00 | — |
+
+- **Findings:** `EventUnbinds` (`0.42 us`) and `EventRemakes` (`0`) are negligible, and `CopyPlanUs` (`28.99 us`) was already tiny. Almost the entire `EventDrainUs` cost (`608.8 -> 2,400.1 us`) comes from sequential `descriptor::remake(handle, By::Drain)` calls (`208 -> 806`, max `2,500` handles, peaking at `10.25 ms` on one frame), driving `between lists: a submission not yet sent` (`2.389 ms/frame`) and `QueueIdleUs` (`8.22 ms` in `26–31s` slow frames). Meanwhile `DirectBusy` (`7,308 / frame`) forces `15.91` queued `HeapBatches`, `17.57` copy flushes (`100%` from `signal_copies`, `0` from tiles/scatter/rollover), and `10.13` GPU waits (`0.907 ms/frame`). Target for **Pass 12**: reuse existing slot resources (`keep_shown_owned` in `make_from`) and test parallel `drained.mirrors` workers.
+
+## Pass 12 · Diag12_Submit (parallel EventMirrors rejected) · 17 December 2026
+
+**Rejected `LARP_PARALLEL_MIRRORS` fan-out (`50FA747A`). Reverted parallel worker pool (`keep_shown_owned` retained).** Archived in `profiles-7c/Diag12_Submit` (`CARD_TIMES=1; BENCH_PROFILE=submit`, `2` warm rides, `3,948` warm CSV frames, `3,477` GPU frames).
+
+| Profile | Warm FPS | 1% / 0.1% low | P99 ms | `PrepUs` | `EventMirrors` / `Us` (warm) | `EventMirrors` / `Us` (`26–31s >=42 ms`) | `between lists` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`Diag11_Submit`** (`1` thread) | 35.660 | 23.96 / 21.53 | 39.349 | 4,677 | 208.1 / 603.5 | 806.4 / 2,391.5 (`10,248` max) | 4.311 ms (`2.389` not sent) |
+| **`Diag12_Submit`** (`4` threads) | 34.860 | 22.01 / 17.69 | 42.044 | 5,515 | 213.1 / **1,230.7** | 961.9 / **3,988.7** (`14,632` max) | 4.718 ms (`2.791` not sent) |
+
+- **Root cause:** Parallelizing `remake(handle, By::Drain)` across `4` threads doubled `EventMirrorUs` (`603.5 -> 1,230.7 us`, `2.90 -> 5.78 us/call`) due to mutex convoying and cache-line bouncing on `texevents::REGISTRY` / `HELD` and D3D12 `CreateShaderResourceView` device locks, adding `+0.402 ms/frame` to GPU `between lists: a submission not yet sent`. Reverted the worker pool cleanly.
+
+## 8.4 `HEAP_SCATTER=1` (`Ref84_HeapScatter`) · 17 December 2026
+
+**Measured on restored 8.4 (`FE719C73`) without shader rebuild (`NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_SCATTER=1`, `HEAP_DIRECT` unset).** Archived in `profiles-7c/Ref84_HeapScatter`. Clean exit, `0.0` camera deviation on warm rides (`17:13:11` `35.81 FPS`, `17:14:17` `35.87 FPS`), max PSO wait `0.6 ms`, `level = 0`, `no_room = 0`.
+
+| Session | Build / Switch | Warm FPS | 1% low | 0.1% low | P99 ms | Slow sec `/112` | `26–31s` slow `/12` | Host `prep_ms` | Peak `card_mb` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Final84` (`A`/`S`/`A2`/`S2` mean) | `8.4` (`HEAP_DIRECT=1`) | 35.069 | 23.511 | 20.479 | 39.564 | 13 / 112 | 5.8 / 12 | 4.934 | 9,537 max |
+| `Ref10_HD0` (`B1+B2`, offline report) | `8.4` (`HEAP_DIRECT=0`) | 36.425 | 22.410 | 19.638 | 41.536 | — | — | — | — |
+| **`Ref84_HeapScatter`** | **`8.4` (`HEAP_SCATTER=1`, `HD=0`)** | **35.840** | **22.405** | **20.825** | **41.700** | **25 / 112** | **10 / 12** | **6.045** | **9,270** (`552` headroom) |
+
+- **Verdict:** Matches the Pass 6B / `Ref10_HD0` trade-off (`+0.77 FPS` average over `Final84` mean and `-267 MiB` lower peak VRAM, at the cost of `-1.1` on 1% low, `+2.1 ms` P99, and `+1.1 ms` CPU `prep_ms`). `HEAP_DIRECT=1` remains the better frame-pacing default (`39.56 ms` P99); real `+2–5 FPS` headroom requires **`larp-shader`** RDNA 2 (`gfx1031`) optimization targeting top shaders (`915ed81ea580a276`, `6d7fe7745ab9c6d8`, `a53a7977fe762268`, `39f0e9aeb156a61c`).
+
 ## Pass 10 · Green screen during Diag10_TakeSplit · 17 December 2026
 
 **Failed session. Exclude from performance comparisons.** The main install still hashes to 8.4 `FE719C73`. The isolated `profiles-7c/Diag10_TakeSplit` ran `4637664B84920D1EED34F9ABB52AD0BDCA28411FF27869323FD3D96ACE79D1BB` on the RX 6750 XT, driver 32.0.21045.35002, Windows 26300. Series X, 1920×1080 render, 3840×2160 HDR10 output, 60 FPS target, tearing allowed, VSync off, FG off, `HEAP_DIRECT=1`, `BENCH_PROFILE=1`, frozen `history84slow` and full pipeline waits. No `PIECES_FIRST` override in the archived INI. Eleven other Pass 10 sessions each produced three CSV rows. This one produced one.

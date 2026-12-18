@@ -1,9 +1,32 @@
 # RX 6750 XT Optimisation Worklist & Pass #4
 
-## Pass 11 · Offline analysis · 17 December 2026
+## Upstream Tracking Registry (Checked 18 December 2026)
+
+| Project | Repo / Mirror | Latest Checked Pin | Focus / Relevance |
+|---|---|---|---|
+| **VODKA** | `skuza-oss/vodka` (`git.gtahub.st/skuza/vodka`) | `v0.7.7` (2026-12-17) | CPU/GPU submission hot paths, `COPY_SLAB_REUSE`, DirectStorage/XMA, LLVM PGO, shader cleanups |
+| **VODKA-RDNA** | `VGLALALA/vodka-rdna` | `v1.4.2-pre.3` (2026-12-17) | AMD RDNA 2–4 stability, `<17 GiB` `jaxe` VRAM pack, worker autosaves, `cache-v06`, blotch/window fixes |
+| **larp-more-better** | `larp-more-better/larp-more-better` (`git.gtahub.st/larp-more-better/larp-more-better`) | `v0.6.3` / `e605cbd` (2026-12-16) | `Start+Select` chord off, `cache-v06` packfiles, native `CS_SortRayTiles` / checkerboard RT sync |
+| **larp-frontier** | `git.gtahub.st/cuddlyblanket/larp-frontier` | `larp-more-better` upstream base | Upstream compiler/engine changes feeding LMB |
+| **Victory Bogdy** | `git.gtahub.st/ByBogdy/victory-bogdy` (`github/ByBogdy--victory-bogdy`) | `v2.4.0` / `launcher-v1.7.2` | Worker compaction, slow-worker telemetry, launcher safemode |
+| **Kelvaroq** | `bardaexe/Kelvaroq` (`git.gtahub.st/recklessfish/kelvaroq`) | `test.46` (`211e332`) | Reload-aware idle memory trim & readback ring |
+| **CNF-KittyGasm** | `git.gtahub.st/ajcorrea/CNF-larp` | Source mirror | Slab slack, ray-tracing barriers/lifetimes, C++17 DXC toolchain |
+| **larp-amd / LarpCity** | `iceboerg00/larp-amd` (`amd-4.7.3`–`4.7.4`), `larpcity/larp`, `jaxe`, `wizard369op/wizardslop`, `VIrage-bench/VIrage` | `amd-4.7.4` / `v1.4-rc.1` / `VIrage v0.7.0` | RDNA 2 heap/quad workarounds, root SRVs (`#6874`), native `1080p` lines (`#6803`), memory patches, benchmark tracks |
+
+## Pass 12 · RDNA 2 Crash Closure & Selected Upstream Carry-Overs (18 December 2026)
+
+- [x] **Systematic RDNA 2 non-pixel `waveReadLaneFirst` guard (`2E898C11`) & Taskbar `Exit-VramSaver` fix:** Guarded provably wave-uniform divergent non-pixel heap handles (`lower.rs`, `shader.rs`, `key.rs` v2; `9,686` shaders including vertex `5d81780e36bf1a03`), added `0x3e7c51f5a390d0f0` to `RDNA2`, and verified **`16,022 / 16,022` D3D12 PSOs** (`0` failures / `0` `amdxc64` crashes), `219` `larp-shader` tests, `550` `larp-gpu` tests, and `25` preset checks. Left `!is_wu` unmarked because `NonUniformResourceIndex` on non-wave-uniform indices triggers `amdxc64.dll+0xd5ae70` (`0xc0000005`) on ~45 compute/vertex PSOs. Fixed `launch2.ps1` / `launcher.ini` (`vram_saver_explorer = off`) to prevent `0x05B4` taskbar hangs.
+- [ ] **P0 · Upstream CPU & GPU Submission Fast Paths (`skuza-oss/vodka v0.7.7`, `0%` shader rebuild):** Port `StagedMemo` + per-list `table_const_raw_srv` / `fed_table_srv_cache`, `FlatBundleCache` / `BundleRecordCache`, surgical static Root Signature 1.1 `Sent` invalidation, short-circuit empty thin command lists + lazy `spare_list` recycling, batched texture descriptor remakes (`remake_batch` skipping `Hold::Unchanged`), single-flush `CopyBatch`, lock-free `mips::sent`, and SplitMix64 texture-reader sharding (`ending3729` / `vodka-rdna #99`).
+- [ ] **P0 · Upstream VRAM, Copy Slabs & 12 GB Headroom (`vodka v0.7.7` + `vodka-rdna v1.4.2 #233/#213/#260/#249`, `0%` shader rebuild):** Port `LARP_COPY_SLAB_REUSE` (`4 MiB` free-list copy slabs + GPU zero-on-reuse), `SetResidencyPriority` (`LARP_RESIDENCY_PRIORITY`: evict streamed textures/upload before render targets), `LARP_PACK_COPIES` (4 small copies/heap on `<17 GiB` AMD), earlier heap compaction (`192 MiB` slack) + `LARP_PAGING_SHED` (`50 ms` heartbeat), `LARP_TRIM_LIST_BUFFERS`, `LARP_GROW_COUNTS_COPIES`, strip-based BCPack decode, stale RT table retirement (`#2892`), and fast aligned geometry release (`#2844`).
+- [ ] **P0 · Worker Autosaves, Contention & Menu-Blotch Stability (`vodka-rdna v1.4.2-pre.3 #243/#271/#204/#256/#259` + `LMB v0.6.2`, `0%` shader rebuild):** Move autosave writes off the game thread (`#243`, removing `300–1400 ms` hitches); port `LARP_RT_HOLD_FRAMES` post-load-only RT hold (`#271`, preventing post-menu/Alt+Tab colour blotches & shadow loss); widen descriptor lock stripes + `LARP_DESCRIPTOR_PARK` (`#204`); skip double prewarm + cap warm-start preloads at `0.6x` budget; turn `Start+Select` menu chord off by default (`LARP_OVERLAY_PAD_CHORD`, `LMB v0.6.2` Pause/Map input-lag fix).
+- [ ] **P1 · Packfile Cache (`cache-v06`, `vodka-rdna v1.4.2 #217` / `LMB v0.6.0`), DirectStorage ZLIB Disk Cache & XMA Audio (`vodka v0.7.7 #2826/#1020`, `0%` shader rebuild):** Replace loose shader/PSO files with `shaders.data/.index` + `blobs.data/.index` packfiles; add persistent ZLIB disk cache + uninitialized `libdeflate` buffers; port XMA 64-bit bit reservoir / AVX2+FMA DSP.
+- [ ] **P1 · LLVM PGO Release Build (`vodka v0.7.7`) & Safe Shader/Visual Parity Passes (`1`-time rebuild, verify on RX 6750 XT):** Evaluate LLVM PGO on `larp.exe` (`0%` shader rebuild); verify & re-enable `simplify_legacy_muls` (`#2511`), `dedup_discards` (`#2512`), `vodka #2585` water dark strips, `#2571` sun-tile guard, `#2573` window-glass Wave32 lane fix, `vodka-rdna #164` empty-join skip, and LMB's native RT/shadow sync fixes (`559d9f0184e15fe3`, `a1bf269d5b19f025`) to retire legacy `.dxil` overrides where safe.
+- [ ] **Explicitly Excluded / Not Carrying Over:** NVIDIA-only `LateWarp` & BLAS compaction (`ka1qux`), RX 9000 `LARP_RAYREGEN` / RDNA 4 paths, `Auto -> XeSS FG` (we keep FG off), `LMB` `LARP_TILED_SHADOWS=stripped` & default `tree_tessellation_enabled=off` (violates visual parity rule).
+
+## Pass 11 · Offline analysis & CPU submission/copy optimization · 17 December 2026
 
 - [x] [Review archived submission gaps, copy waits and barriers](pass11-offline.md). Keep live 8.4 unchanged. The largest measured gap preceded submission.
-- [ ] Separate descriptor maintenance, early and late drains, and copy flush reasons in offline instrumentation work. Preserve queue waits and resource retirement. GPU validation remains paused.
+- [x] [Implement offline CPU submission helper reuse, copy-planner scratch reuse, and `LARP_BENCH_PROFILE=submit` breakdown](pass11-offline.md#pass-11-offline-implementation) (`SUBMIT_HELPERS`, `SmallVec` group marks, `COPY_SCRATCH` + sorted-disjoint `copy_spans` fast path, and event unbind/mirror/remake, early/late drain, copy-flush reason, and fence check telemetry). Isolated release build `F66E8AA8` packaged in [`dist/pass11`](dist/pass11/pass11-offline-F66E8AA8.zip) (`41/41` CPU release + `10` stress runs, `41/41` CPU debug, `larp-shader`/`larp-formats`, `25/25` Python offline tests passing; `544` GPU/unselected `larp-gpu` tests and `17` ignored shader/format tests excluded). Queue waits, barriers, and resource retirement remain preserved; GPU validation stays paused and live 8.4 (`FE719C73`) untouched.
 
 ## Pass 10 · GPU timeout · 17 December 2026
 

@@ -1658,6 +1658,22 @@ impl HostHeap {
         }
     }
 
+    fn keep_if_changed(&self, index: u32, raw: usize, make: impl FnOnce() -> ID3D12Resource) {
+        use windows::core::Interface;
+        if let Some(slot) = self.kept.get(index as usize) {
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.as_ref().is_some_and(|k| k.as_raw() as usize == raw) {
+                return;
+            }
+            let old = kept.replace(make());
+            drop(kept);
+            // As in `keep`.
+            if let Some(old) = old {
+                crate::host::retire(old);
+            }
+        }
+    }
+
     /// Slot `index` now views `resource`. A slot that held it already is
     /// left as it is: the views made at a bind are nearly all of one buffer
     /// (the fed heap's), and a reference taken and the old one
@@ -1667,18 +1683,16 @@ impl HostHeap {
         use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
-        if let Some(slot) = self.kept.get(index as usize) {
-            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
-                return;
-            }
-            let old = kept.replace(resource.clone());
-            drop(kept);
-            // As in `keep`.
-            if let Some(old) = old {
-                crate::host::retire(old);
-            }
-        }
+        self.keep_if_changed(index, resource.as_raw() as usize, || resource.clone());
+    }
+
+    /// Owned variant of [`Self::keep_shown`] avoiding an extra clone and
+    /// retirement when the slot already holds the same host resource.
+    fn keep_shown_owned(&self, index: u32, resource: ID3D12Resource) {
+        use windows::core::Interface;
+        #[cfg(feature = "diagnostics")]
+        crate::host::shown_after_let_go(&resource, index, "kept by the slot");
+        self.keep_if_changed(index, resource.as_raw() as usize, move || resource);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -2190,7 +2204,10 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
-                self.keep(index, kept.flatten());
+                match kept.flatten() {
+                    Some(resource) => self.keep_shown_owned(index, resource),
+                    None => self.keep(index, None),
+                }
             }
             if publishes_stride {
                 // Best-effort CPU/compiler ordering so the descriptor and shift

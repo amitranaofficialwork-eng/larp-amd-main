@@ -39,9 +39,9 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // translate for 64 (`host_runs_wave64`).
     ("wave64_retry", 1),
     // Heap indices read as one value for the wave (`heap_first_lane`).
-    ("heap_first_lane", 1),
+    ("heap_first_lane", 2),
     // Programs whose heap indices are marked non-uniform (`heap_nonuniform_programs`).
-    ("heap_nonuniform", 1),
+    ("heap_nonuniform", 2),
     // AMD BVH atomic fences (`bvh_fences_enabled`).
     ("bvh_fences", 1),
     // `LARP_MESH_COUNTS=exact`.
