@@ -1425,7 +1425,7 @@ function Preset-List {
         borderless = 'on'; antilag2 = 'on'
         upscaler = 'fsr'; upscaler_sharpening = '0.4'
         frame_generation = 'off'; texture_detail = 'full'
-        texture_distance_all = '1.5'; object_detail_distance = '1.5'; texture_distance_distant = '1.5'
+        texture_distance_all = '1'; object_detail_distance = '1'; texture_distance_distant = '1'
         depth_of_field = 'off'; vignette = 'off'; dark_edges = 'on'; heat_haze = 'on'
         first_person = 'off'; motion_blur = 'off'; global_illumination_quality = 'medium'
     }
@@ -1490,7 +1490,7 @@ function Preset-List {
             name = 'Series X : Pristine : 1440p | Quality'
             about = '1712x960 to 1440p. Higher render detail. RX 6750 XT Route 1 averaged 30 FPS unlocked and exceeded the Windows VRAM budget in busy scenes.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
         },
@@ -1502,7 +1502,7 @@ function Preset-List {
             name = 'Series X : Pristine : 1080p | Native AA'
             about = '1920x1080 FSR Native AA (1x render scale). More internal pixels than 1440p Quality, with a smaller output image. Series X reflection settings.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'native' }))
         },
@@ -1514,7 +1514,7 @@ function Preset-List {
             name = 'Series X : Pristine : 4K'
             about = '3840x2160 output with FSR Quality (~1440p internal, 0.2 sharp) and full Series X settings. Heaviest GPU load, best for cruising or screenshots.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '3840x2160'; upscaler_mode = 'quality' }))
         },
@@ -1526,7 +1526,7 @@ function Preset-List {
             name = 'Series S : Pristine : 1440p'
             about = '2560x1440 FSR Quality (~960p internal). Lighter Series S RT/volumetrics paired with High shadows/mirrors/tessellation/water, Medium reflections and Ultra textures.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
         },
@@ -1538,7 +1538,7 @@ function Preset-List {
             name = 'Series S : Pristine : 1080p'
             about = '1920x1080 FSR Quality (~720p internal) with High shadows/mirrors/tessellation/water, Medium reflections and Ultra textures.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
         },
@@ -1550,7 +1550,7 @@ function Preset-List {
             name = 'Series S : Pristine : 4K'
             about = '3840x2160 FSR Quality (~1440p internal, 0.2 sharp) with lighter Series S RT/volumetrics and upgraded High shadows/mirrors/water plus Ultra textures.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '3840x2160'; upscaler_mode = 'quality' }))
         },
@@ -1560,9 +1560,9 @@ function Preset-List {
             defer_lists = 'on'
             group = 'Refined (Performance, no FG)'
             name = 'Series X : Refined : 1440p | Balanced'
-            about = 'Recommended for the RX 6750 XT. 1488x832 to 1440p, 16x AF and title reflections. Route 1 averaged 33 FPS unlocked. Try Lock 30 for even pacing.'
+            about = 'Recommended starting point for the RX 6750 XT. FSR Balanced at 1440p with 1.0x texture/object distance and 16x AF. Try Lock 30 for even pacing.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced' }))
         },
@@ -1572,9 +1572,9 @@ function Preset-List {
             defer_lists = 'on'
             group = 'Refined (Performance, no FG)'
             name = 'Series X : Refined : 1440p | Medium reflections'
-            about = 'Balanced with Medium reflections instead of the Series X default. Same 16x AF, shadows, full texture detail and VSync. Compare wet roads and moving cars.'
+            about = 'Balanced with Medium reflections instead of the Series X default. Keeps 16x AF, shadows and full texture detail. Compare wet roads and moving cars.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced'; reflection_quality = 'medium' }))
         },
@@ -1586,7 +1586,7 @@ function Preset-List {
             name = 'Series X : Refined : 1080p | Quality'
             about = '1920x1080 FSR Quality (720p internal, 0.2 sharp). Series X lighting and reflections. Lowest internal resolution in the Series X presets for demanding scenes.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
         },
@@ -1598,7 +1598,7 @@ function Preset-List {
             name = 'Series S : Refined : 1440p'
             about = '2560x1440 FSR Quality (~960p internal). Crisp 1440p output with Medium shadows/reflections, High mirrors/water/tessellation and full textures for demanding missions.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, $sRefinedExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
         },
@@ -1610,9 +1610,39 @@ function Preset-List {
             name = 'Series S : Refined : 1080p'
             about = '1920x1080 FSR Quality (720p internal). Medium shadows/reflections, High mirrors/water/tessellation and full textures — highest stability margin in intense scenes.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240; MIP_BIAS=auto; DS_TRIGGER_RUMBLE=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
             hdr = 'on'
             settings = (& $merge @($playCommon, $sRefinedExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
+        },
+        [ordered]@{
+            id = 'x_refined_1440_detail'
+            canLock = $true
+            defer_lists = 'on'
+            group = 'Refined (Performance, no FG)'
+            name = 'Series X : Refined : 1440p | Extended detail'
+            about = 'Optional 1.5x texture/object distance with 0.6 sharpening. Uses more streaming/draw work than the standard 1.0x profiles; not benchmark-validated.'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, [ordered]@{
+                resolution = '2560x1440'; upscaler_mode = 'balanced'; upscaler_sharpening = '0.6'
+                texture_distance_all = '1.5'; object_detail_distance = '1.5'; texture_distance_distant = '1.5'
+            }))
+        },
+        [ordered]@{
+            id = 'x_refined_1440_fsr_fg'
+            canLock = $false
+            defer_lists = 'on'
+            group = 'Frame Generation'
+            name = 'Series X : FSR Frame Generation : 1440p | 2x'
+            about = '30 FPS game cap with FSR 2x frame generation. Generated frames do not make game simulation or input run at 60 FPS. Compare latency and stability before daily use.'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600; EVEN_PACING=1'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, [ordered]@{
+                resolution = '2560x1440'; frame_rate = '30'; upscaler_mode = 'balanced'
+                frame_generation = '2x'; frame_generator = 'fsr'
+            }))
         }
     )
 }
@@ -1754,7 +1784,7 @@ function Render-PresetRow($p, [bool]$deletable = $false) {
 }
 function Show-Presets {
     $c = $ui.Content
-    $note = Text 'Play presets keep VSync on and frame generation off. Lock 30 FPS uses even pacing. Unlock sets a 60 FPS cap. Use Benchmarking > Reference for throughput.' 13 $muted
+    $note = Text 'Normal play presets use a 60 FPS cap with no forced VSync or extra mip bias. Lock 30 FPS uses even pacing. The 1.5x detail and Frame Generation options are separate; benchmark presets stay unchanged.' 13 $muted
     $note.Margin = '0,4,0,8'; [void]$c.Children.Add($note)
     [void]$c.Children.Add((Heading 'VRAM Saver (saved immediately)'))
     $vsBox = New-Object Windows.Controls.StackPanel; $vsBox.Orientation = 'Horizontal'
