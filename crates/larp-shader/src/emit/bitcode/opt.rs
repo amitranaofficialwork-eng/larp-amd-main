@@ -46,6 +46,9 @@
 //!   rewrite into Wave32 cooperative ballot scans.
 //! - [`DOM_LOADS`]: raw SRV loads are reused across dominated blocks while
 //!   every path between them preserves memory.
+//! - [`MEMFENCE`]: conservative coalescing of adjacent `dx.op.barrier` calls
+//!   where one fence mode fully covers another without memory operations
+//!   between them.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -91,9 +94,13 @@ pub const WIDE: u32 = 4096;
 /// Reuse raw SRV loads across blocks dominated by the original load, while
 /// every path preserves its memory.
 pub const DOM_LOADS: u32 = 8192;
+/// Coalesce adjacent `dx.op.barrier` calls when one fence mode is a strict
+/// superset of the other and memory-effects do not appear between them.
+pub const MEMFENCE: u32 = 32768;
 /// The passes over the module.
 pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS;
+    DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | INT_RANGE | IDIOMS | GUARDS | WIDE | DOM_LOADS
+        | MEMFENCE;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -794,8 +801,10 @@ impl Module {
                 self.dedup_discards();
             }
             self.drop_dead();
-            self.dedup_barriers();
-        } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
+            if passes & MEMFENCE != 0 {
+                self.dedup_barriers();
+            }
+        } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS | MEMFENCE) != 0 {
             // Folding can remove the last call to an intrinsic. Its unused
             // declaration is invalid even when instruction DCE is disabled.
             self.drop_unused_functions();
@@ -11217,7 +11226,7 @@ mod pr3145_tests {
         k.m.call(k.b, first, vec![one, one]);
         k.m.call(k.b, barrier, vec![one, one]);
         k.m.terminate(k.b, Term::Ret);
-        k.m.optimise(DEAD);
+        k.m.optimise(DEAD | MEMFENCE);
         assert_eq!(body(&k.m, k.b), 1, "the barrier");
         // The declarations nothing calls any more are gone, and the call
         // that stayed names its function by the new number.
@@ -12483,7 +12492,7 @@ mod pr3145_tests {
         k.m.call(k.b, k.writes, vec![zero, zero]);
         k.m.call(k.b, barrier, vec![op80, m9]);
         k.m.terminate(k.b, Term::Ret);
-        k.m.optimise(DEAD);
+        k.m.optimise(DEAD | MEMFENCE);
         let barriers: Vec<u32> = k.m.blocks[k.b]
             .body
             .iter()

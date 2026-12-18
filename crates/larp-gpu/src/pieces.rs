@@ -376,6 +376,28 @@ impl State {
         found
     }
 
+    /// Live pieces whose system range meets `[a, b)`, by address, specialized
+    /// for release ranges: fully covered `REACH` partitions skip per-piece
+    /// overlap checks.
+    fn meeting_released(&self, a: usize, b: usize) -> Vec<u64> {
+        let end = b.max(a + 1);
+        let mut found = Vec::new();
+        for part in a / REACH..=(end - 1) / REACH {
+            let Some(there) = self.by_system.get(&part) else { continue };
+            let part_from = part.saturating_mul(REACH);
+            let part_to = part.saturating_add(1).saturating_mul(REACH);
+            let full = a <= part_from && part_to <= end;
+            if full {
+                found.extend(there.iter().copied());
+            } else {
+                found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, end))));
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
@@ -602,6 +624,53 @@ impl State {
         a.used += len16;
         // SAFETY: inside the upload buffer's mapping (`UPLOAD` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
+    }
+}
+
+#[cfg(test)]
+mod release_meeting_tests {
+    use super::{Kind, Piece, REACH, State};
+
+    fn add_piece(state: &mut State, address: u64, system: usize, used: usize) {
+        state.pieces.insert(
+            address,
+            Piece {
+                id: address,
+                slot: 0,
+                offset: 0,
+                len: used.max(1) as u64,
+                system,
+                used,
+                object: address as usize,
+                bind: 0,
+                kind: Kind::Other,
+                written: false,
+                span: None,
+                #[cfg(feature = "diagnostics")]
+                bound: false,
+            },
+        );
+        for part in system / REACH..=(system + used.max(1) - 1) / REACH {
+            state.by_system.entry(part).or_default().push(address);
+        }
+    }
+
+    #[test]
+    fn release_meeting_matches_general_meeting_for_aligned_and_edge_ranges() {
+        let mut state = State::default();
+        add_piece(&mut state, 10, 100, 200);
+        add_piece(&mut state, 20, REACH - 50, 120);
+        add_piece(&mut state, 30, 2 * REACH + 10, 40);
+        add_piece(&mut state, 40, 3 * REACH + 5, 20);
+        for (start, end) in [
+            (0, REACH),
+            (REACH, 3 * REACH),
+            (REACH - 20, REACH + 20),
+            (2 * REACH, 2 * REACH + 1),
+            (2 * REACH + 10, 3 * REACH + 1),
+        ] {
+            assert_eq!(state.meeting(start, end), state.meeting_released(start, end), "range [{start}, {end})");
+        }
     }
 }
 
@@ -974,7 +1043,7 @@ pub(crate) fn released(system: usize, len: usize) {
     }
     let mut g = state(Metric::PiecesHoldReleaseNs);
     let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
+    for address in s.meeting_released(system, system + len.max(1)) {
         s.release(address);
         add(RELEASED, 1);
     }

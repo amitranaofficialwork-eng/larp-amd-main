@@ -66,6 +66,15 @@ pub fn use_pipeline_cache(dir: PathBuf) {
     let _ = DIR.set(dir);
 }
 
+fn save_disk_index() {
+    let (Some(dir), Some(index)) = (entries(), DISK_INDEX.get()) else {
+        return;
+    };
+    if let Err(error) = index.save(dir) {
+        tracing::debug!(%error, path = %index_path(dir).display(), "pipeline blobs: index was not saved");
+    }
+}
+
 /// The folder they are kept in, if any.
 pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
@@ -166,6 +175,7 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+    save_disk_index();
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -535,6 +545,17 @@ fn validated_payload(bytes: &[u8]) -> Option<&[u8]> {
         .then_some(payload)
 }
 
+fn read_packed(dir: &Path, entry: PackedEntry) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(packed_data_path(dir)).ok()?;
+    if file.seek(SeekFrom::Start(entry.offset)).ok()? != entry.offset {
+        return None;
+    }
+    let mut out = vec![0u8; entry.len as usize];
+    file.read_exact(&mut out).ok()?;
+    (blake3::hash(&out).as_bytes()[..16] == entry.hash16).then_some(out)
+}
+
 fn hex_pair(pair: &[u8; 2]) -> Option<u8> {
     let digit = |b: u8| char::from(b).to_digit(16).map(|n| n as u8);
     Some((digit(pair[0])? << 4) | digit(pair[1])?)
@@ -552,13 +573,90 @@ fn parse_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
     Some(bytes)
 }
 
+#[derive(Clone, Copy)]
+struct PackedEntry {
+    offset: u64,
+    len: u32,
+    hash16: [u8; 16],
+}
+
 /// The 256 pipeline key prefixes. The scan records candidate files from
 /// directory metadata; a normal load verifies the header and payload hash.
-struct DiskIndex([RwLock<HashSet<[u8; 16]>>; 256]);
+struct DiskIndex {
+    loose: [RwLock<HashSet<[u8; 16]>>; 256],
+    packed: RwLock<HashMap<[u8; 16], PackedEntry>>,
+}
 
 impl DiskIndex {
+    fn empty() -> Self {
+        Self {
+            loose: std::array::from_fn(|_| RwLock::new(HashSet::new())),
+            packed: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn load(dir: &Path) -> Option<Self> {
+        let bytes = std::fs::read(index_path(dir)).ok()?;
+        if bytes.len() < INDEX_HEADER || &bytes[..INDEX_HEADER] != INDEX_TAG {
+            return None;
+        }
+        let body = &bytes[INDEX_HEADER..];
+        let (keys, rem) = body.as_chunks::<16>();
+        if !rem.is_empty() {
+            return None;
+        }
+        let index = Self::empty();
+        for key in keys {
+            index.insert(*key);
+        }
+        Some(index)
+    }
+
+    fn load_packed(&self, dir: &Path) {
+        let Ok(bytes) = std::fs::read(packed_index_path(dir)) else {
+            return;
+        };
+        if bytes.len() < PACKED_INDEX_HEADER || &bytes[..PACKED_INDEX_HEADER] != PACKED_INDEX_TAG {
+            return;
+        }
+        let body = &bytes[PACKED_INDEX_HEADER..];
+        let records = body.len() / PACKED_INDEX_RECORD;
+        for i in 0..records {
+            let at = i * PACKED_INDEX_RECORD;
+            let rec = &body[at..at + PACKED_INDEX_RECORD];
+            let mut key = [0u8; 16];
+            key.copy_from_slice(&rec[..16]);
+            let mut hash16 = [0u8; 16];
+            hash16.copy_from_slice(&rec[28..44]);
+            let entry = PackedEntry {
+                offset: u64::from_le_bytes(rec[16..24].try_into().unwrap_or_default()),
+                len: u32::from_le_bytes(rec[24..28].try_into().unwrap_or_default()),
+                hash16,
+            };
+            self.insert_packed_entry(key, entry);
+        }
+    }
+
+    fn save(&self, dir: &Path) -> std::io::Result<usize> {
+        let mut keys = Vec::new();
+        for bucket in &self.loose {
+            let held = bucket.read().unwrap_or_else(|e| e.into_inner());
+            keys.extend(held.iter().copied());
+        }
+        let mut bytes = Vec::with_capacity(INDEX_HEADER + keys.len() * 16);
+        bytes.extend_from_slice(INDEX_TAG);
+        for key in &keys {
+            bytes.extend_from_slice(key);
+        }
+        let path = index_path(dir);
+        let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), TMP_SEQ.fetch_add(1, Relaxed)));
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(keys.len())
+    }
+
     fn scan(dir: &Path) -> Self {
-        let index = Self(std::array::from_fn(|_| RwLock::new(HashSet::new())));
+        let index = Self::empty();
         let Ok(entries) = std::fs::read_dir(dir) else {
             return index;
         };
@@ -596,7 +694,7 @@ impl DiskIndex {
                         Some(key)
                     })
                     .collect();
-                index.0[usize::from(*prefix)]
+                index.loose[usize::from(*prefix)]
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
                     .extend(keys);
@@ -612,31 +710,92 @@ impl DiskIndex {
     }
 
     fn contains(&self, key: &[u8; 16]) -> bool {
-        self.0[usize::from(key[0])]
+        if self.loose[usize::from(key[0])]
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .contains(key)
+        {
+            return true;
+        }
+        self.packed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(key)
     }
 
     fn insert(&self, key: [u8; 16]) {
-        self.0[usize::from(key[0])]
+        self.loose[usize::from(key[0])]
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .insert(key);
     }
 
     fn remove(&self, key: &[u8; 16]) {
-        self.0[usize::from(key[0])]
+        self.loose[usize::from(key[0])]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+        self.packed
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(key);
     }
+
+    fn packed(&self, key: &[u8; 16]) -> Option<PackedEntry> {
+        self.packed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    }
+
+    fn insert_packed_entry(&self, key: [u8; 16], entry: PackedEntry) {
+        self.loose[usize::from(key[0])]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+        self.packed
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, entry);
+    }
 }
+
+const INDEX_FILE: &str = "blobs-index-v1.bin";
+const INDEX_TAG: &[u8; 8] = b"VICIDX01";
+const INDEX_HEADER: usize = INDEX_TAG.len();
+const PACKED_DATA_FILE: &str = "blobs.data";
+const PACKED_INDEX_FILE: &str = "blobs.index";
+const PACKED_INDEX_TAG: &[u8; 8] = b"VICBDX01";
+const PACKED_INDEX_HEADER: usize = PACKED_INDEX_TAG.len();
+const PACKED_INDEX_RECORD: usize = 16 + 8 + 4 + 16;
+
+fn index_path(dir: &Path) -> PathBuf {
+    dir.join(INDEX_FILE)
+}
+
+fn packed_data_path(dir: &Path) -> PathBuf {
+    dir.join(PACKED_DATA_FILE)
+}
+
+fn packed_index_path(dir: &Path) -> PathBuf {
+    dir.join(PACKED_INDEX_FILE)
+}
+
+static PACKED_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 static DISK_INDEX: OnceLock<DiskIndex> = OnceLock::new();
 
 fn disk_index(dir: &Path) -> &'static DiskIndex {
-    DISK_INDEX.get_or_init(|| DiskIndex::scan(dir))
+    DISK_INDEX.get_or_init(|| {
+        let index = DiskIndex::load(dir).unwrap_or_else(|| {
+            let index = DiskIndex::scan(dir);
+            let _ = index.save(dir);
+            index
+        });
+        index.load_packed(dir);
+        index
+    })
 }
 
 fn invalidate_indexed(name: &str) {
@@ -742,6 +901,13 @@ fn read(name: &str) -> Found {
         return Found::Blob(blob.clone());
     }
     let Some(dir) = entries() else { return Found::Absent };
+    let packed = parse_hex(name).and_then(|key| {
+        let entry = disk_index(dir).packed(&key)?;
+        read_packed(dir, entry).map(Arc::<[u8]>::from)
+    });
+    if let Some(blob) = packed {
+        return Found::Blob(blob);
+    }
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
     let bytes = std::fs::read(path_of(dir, name));
@@ -1228,6 +1394,45 @@ fn send(job: Job) -> bool {
     writers[index].send(job).is_ok()
 }
 
+fn append_packed_entry(dir: &Path, index: &DiskIndex, key: [u8; 16], blob: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let _held = PACKED_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let data_path = packed_data_path(dir);
+    let mut data = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&data_path)?;
+    let offset = data.seek(SeekFrom::End(0))?;
+    data.write_all(blob)?;
+    drop(data);
+
+    let packed = PackedEntry {
+        offset,
+        len: blob.len() as u32,
+        hash16: blake3::hash(blob).as_bytes()[..16]
+            .try_into()
+            .expect("slice length checked"),
+    };
+    let mut rec = [0u8; PACKED_INDEX_RECORD];
+    rec[..16].copy_from_slice(&key);
+    rec[16..24].copy_from_slice(&packed.offset.to_le_bytes());
+    rec[24..28].copy_from_slice(&packed.len.to_le_bytes());
+    rec[28..44].copy_from_slice(&packed.hash16);
+    let index_path = packed_index_path(dir);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&index_path)?;
+    if file.metadata()?.len() == 0 {
+        file.write_all(PACKED_INDEX_TAG)?;
+    }
+    file.write_all(&rec)?;
+    drop(file);
+    index.insert_packed_entry(key, packed);
+    Ok(())
+}
+
 /// Writes to a unique temporary path beside the entry, then renames it when whole.
 fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
@@ -1280,6 +1485,9 @@ fn write(dir: &Path, index: &DiskIndex, name: &str, blob: &[u8], replace: bool) 
         Ok(()) => {
             if let Some(key) = key {
                 index.insert(key);
+                if let Err(error) = append_packed_entry(dir, index, key, blob) {
+                    tracing::debug!(%error, path = %packed_data_path(dir).display(), "pipeline blobs: packed entry was not written");
+                }
             }
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
@@ -1327,6 +1535,7 @@ pub(crate) fn end() {
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
+    save_disk_index();
     say("the end");
 }
 
@@ -1461,8 +1670,34 @@ mod tests {
         );
         std::fs::remove_file(&path)?;
         std::fs::remove_file(&other_path)?;
+        let _ = std::fs::remove_file(packed_data_path(&root));
+        let _ = std::fs::remove_file(packed_index_path(&root));
         std::fs::remove_dir(path.parent().unwrap())?;
         std::fs::remove_dir(other_path.parent().unwrap())?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn disk_index_roundtrip_persists_blob_keys() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("larp-blob-index-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let name = "0f000000000000000000000000000000";
+        let key = parse_hex(name).unwrap();
+        let index = DiskIndex::empty();
+        write(&root, &index, name, b"saved", false);
+        assert!(index.contains(&key));
+        let saved = index.save(&root)?;
+        assert!(saved >= 1);
+        let loaded = DiskIndex::load(&root).expect("saved index is readable");
+        assert!(loaded.contains(&key));
+        assert!(std::fs::metadata(index_path(&root)).is_ok());
+
+        let path = path_of(&root, name);
+        std::fs::remove_file(path)?;
+        std::fs::remove_file(index_path(&root))?;
+        let _ = std::fs::remove_file(packed_data_path(&root));
+        let _ = std::fs::remove_file(packed_index_path(&root));
+        std::fs::remove_dir(root.join("0f"))?;
         std::fs::remove_dir(root)
     }
 
@@ -1495,8 +1730,32 @@ mod tests {
             assert!(on_disk(name));
             std::fs::remove_file(path)?;
         }
+        let _ = std::fs::remove_file(index_path(dir));
+        let _ = std::fs::remove_file(packed_data_path(dir));
+        let _ = std::fs::remove_file(packed_index_path(dir));
         std::fs::remove_dir(dir.join("00"))?;
         std::fs::remove_dir(dir)?;
+        std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn packed_index_roundtrip_reads_payload() -> std::io::Result<()> {
+        let root = std::env::temp_dir().join(format!("larp-blob-packed-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let name = "ab000000000000000000000000000000";
+        let key = parse_hex(name).unwrap();
+        let index = DiskIndex::empty();
+        append_packed_entry(&root, &index, key, b"packed-entry")?;
+        assert!(index.contains(&key));
+
+        let loaded = DiskIndex::empty();
+        loaded.load_packed(&root);
+        assert!(loaded.contains(&key));
+        let entry = loaded.packed(&key).expect("packed entry indexed");
+        assert_eq!(read_packed(&root, entry), Some(b"packed-entry".to_vec()));
+
+        std::fs::remove_file(packed_data_path(&root))?;
+        std::fs::remove_file(packed_index_path(&root))?;
         std::fs::remove_dir(root)
     }
 

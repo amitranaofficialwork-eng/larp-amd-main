@@ -588,6 +588,16 @@ pub(crate) struct State {
     /// `(heap_key, buffer_raw, offset, len)` (`vodka B3`), cleared on epoch/list changes.
     table_const_raw_key: ((u64, u64), u64),
     table_const_raw_srv: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+    /// Per-list cache of `BYTES_IN_HEAP` table words for staged fed-heap records, keyed by
+    /// `(heap_key, record_words)`, so repeated slot walks do not redo fed-heap lookup work.
+    fed_table_cache_list: u64,
+    fed_table_srv_cache: crate::host::FastMap<(usize, [u64; 4]), u32>,
+    /// Per-list decode cache for 32-byte descriptor records (`record_from_words`), keyed by
+    /// the pre-read four u64 words, reused across repeated table walks on the same host list.
+    bundle_record_cache_list: u64,
+    bundle_record_cache: crate::host::FastMap<[u64; 4], Option<crate::descriptor::DecodedRecord>>,
+    /// One-entry MRU for `bundle_record_cache` lookups: `(words, decoded, valid)`.
+    bundle_record_mru: ([u64; 4], Option<crate::descriptor::DecodedRecord>, bool),
     /// Per-list cache of single-table stage `Source::Own` scratch placements for
     /// standing tables with `built.bytes` overlapping `table_plan.slot_bits`,
     /// keyed by `(built_chunk, built_offset, table_plan_ptr)` -> `(chunk, offset, len)`.
@@ -3420,6 +3430,21 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Fast path for [`Self::reset`] when `self` is freshly cleared from the
+    /// spare-state pool or a new default state.
+    pub(crate) fn reset_clean(&mut self, pipeline: This) {
+        debug_assert!(
+            self.dynamic.is_empty()
+                && self.held.is_empty()
+                && self.host_pipeline == 0
+                && self.part == 0
+                && !self.tables_gone
+                && !self.dirty_targets
+        );
+        self.pending_replay = true;
+        self.pipeline = pipeline as usize;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -3488,6 +3513,11 @@ impl State {
             byte_views,
             table_const_raw_key,
             table_const_raw_srv,
+            fed_table_cache_list,
+            fed_table_srv_cache,
+            bundle_record_cache_list,
+            bundle_record_cache,
+            bundle_record_mru,
             own_cache_list,
             own_table_cache,
             last_list_view,
@@ -3580,6 +3610,11 @@ impl State {
         byte_views.reuse();
         *table_const_raw_key = Default::default();
         table_const_raw_srv.reuse();
+        *fed_table_cache_list = 0;
+        fed_table_srv_cache.reuse();
+        *bundle_record_cache_list = 0;
+        bundle_record_cache.reuse();
+        *bundle_record_mru = ([0; 4], None, false);
         *own_cache_list = 0;
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
@@ -5094,6 +5129,52 @@ impl State {
     }
 
     #[inline]
+    fn fed_table_word(
+        &mut self,
+        list: &HostList,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        record_words: [u64; 4],
+        staged: Option<&crate::descriptor::Record>,
+    ) -> Option<u32> {
+        if self.fed_table_cache_list != list.id() {
+            self.fed_table_cache_list = list.id();
+            self.fed_table_srv_cache.clear();
+        }
+        let key = (heap_key, record_words);
+        if let Some(&word) = self.fed_table_srv_cache.get(&key) {
+            return Some(word);
+        }
+        let word = bytes_word_from_record(list, host, &mut self.fed_held, staged)?;
+        self.fed_table_srv_cache.insert(key, word);
+        Some(word)
+    }
+
+    #[inline]
+    fn decode_record_cached(
+        &mut self,
+        list: &HostList,
+        words: [u64; 4],
+    ) -> Option<crate::descriptor::DecodedRecord> {
+        if self.bundle_record_cache_list != list.id() {
+            self.bundle_record_cache_list = list.id();
+            self.bundle_record_cache.clear();
+            self.bundle_record_mru = ([0; 4], None, false);
+        }
+        if self.bundle_record_mru.2 && self.bundle_record_mru.0 == words {
+            return self.bundle_record_mru.1;
+        }
+        if let Some(decoded) = self.bundle_record_cache.get(&words) {
+            self.bundle_record_mru = (words, *decoded, true);
+            return *decoded;
+        }
+        let decoded = crate::descriptor::record_from_words(words);
+        self.bundle_record_cache.insert(words, decoded);
+        self.bundle_record_mru = (words, decoded, true);
+        decoded
+    }
+
+    #[inline]
     fn table_raw_slot(
         &mut self,
         key: (usize, usize, u64, u64),
@@ -5201,7 +5282,7 @@ impl State {
         } else {
             [0; 4]
         };
-        let decoded = title.and_then(|_| crate::descriptor::record_from_words(record));
+        let decoded = title.and_then(|_| self.decode_record_cached(list, record));
         let takes_slot = table_plan.is_some_and(|tp| {
             tp.every_slot || tp.slot_bits.get(entry as usize / 64).is_some_and(|w| w & 1 << (entry % 64) != 0)
         });
@@ -5234,7 +5315,7 @@ impl State {
                 e.word
             }
         } else if !takes_slot
-            && let Some(w) = bytes_word_from_record(list, host, &mut self.fed_held, staged_rec)
+            && let Some(w) = self.fed_table_word(list, host, heap_key, record, staged_rec)
         {
             drop(_guard);
             w
@@ -7445,7 +7526,7 @@ impl State {
                     let view = if persistent {
                         self.built_ref(compute, at).at.get(k).and_then(|&i| {
                             let entry = usize::from(i).checked_sub(1)?;
-                            decoded_view(crate::descriptor::record_from_words(snapshot.entries[entry]))
+                            decoded_view(self.decode_record_cached(list, snapshot.entries[entry]))
                         })
                     } else {
                         crate::descriptor::view(table + k as u64 * 32)
@@ -7786,12 +7867,12 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let decoded = crate::descriptor::record_from_words(record);
+                let decoded = self.decode_record_cached(list, record);
                 let staged = match decoded.as_ref() {
                     Some(crate::descriptor::DecodedRecord::Staged(record)) => Some(record),
                     _ => None,
                 };
-                let entry = match bytes_word_from_record(list, host, &mut self.fed_held, staged) {
+                let entry = match self.fed_table_word(list, host, heap_key, record, staged) {
                     Some(word) => {
                         built.bytes.push(k);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -7841,7 +7922,7 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
-                let decoded = crate::descriptor::record_from_words(snapshot.entries[i]);
+                let decoded = state.decode_record_cached(list, snapshot.entries[i]);
                 let entry = self.list_entry(list, title(k), host, heap_key, staged_region, entry_kind(*e), reads.has(k), kept, decoded);
                 let Some(entry) = entry else {
                     built.made = false;
@@ -7904,7 +7985,7 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            let decoded = crate::descriptor::record_from_words(snapshot.entries[i]);
+            let decoded = self.decode_record_cached(list, snapshot.entries[i]);
             if let Some(lasts) = state.read_entry(list, staged_region, built.words[k as usize], decoded, entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
@@ -7975,7 +8056,7 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            let decoded = title.and_then(|_| crate::descriptor::record_from_words(crate::descriptor::record_words(handle)));
+            let decoded = title.and_then(|_| self.decode_record_cached(list, crate::descriptor::record_words(handle)));
             self.list_entry(list, title, host, heap_key, staged_region, entry_kind(old), false, None, decoded)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
@@ -8491,7 +8572,7 @@ impl State {
         if let Some(&cached) = self.byte_views.get(&key) {
             return Some(cached);
         }
-        let Some(view) = decoded_view(crate::descriptor::record_from_words(words)) else {
+        let Some(view) = decoded_view(self.decode_record_cached(list, words)) else {
             return Some(host.title_null());
         };
         let index = self.single(heap_key, host)?;
@@ -10344,6 +10425,28 @@ mod tests {
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
+    }
+
+    #[test]
+    fn reset_clean_matches_reset_on_fresh_default_and_cleared_states() {
+        let fake_pso = 0x1234_5678usize as This;
+        let mut via_reset = State::default();
+        let mut via_clean = State::default();
+        assert!(!via_reset.pending_replay);
+        assert!(!via_clean.pending_replay);
+        via_reset.reset(fake_pso);
+        via_clean.reset_clean(fake_pso);
+        assert!(via_reset.pending_replay);
+        assert_eq!(via_clean.pending_replay, via_reset.pending_replay);
+        assert_eq!(via_clean.pipeline, via_reset.pipeline);
+
+        let mut recycled = State::default();
+        recycled.set_quad_mask(0x55);
+        recycled.clear();
+        recycled.reset_clean(fake_pso);
+        assert!(recycled.pending_replay);
+        assert_eq!(recycled.pipeline, fake_pso as usize);
+        assert!(recycled.quad_mask.is_none());
     }
 }
 

@@ -71,6 +71,21 @@ cargo build --release -p larp
 
 Copy `target\release\larp.exe` into the `bin\` folder of a release package. Every `LARP_*` switch is listed in [docs/environment-variables.md](docs/environment-variables.md).
 
+Optional LLVM PGO workflow (one-time profile capture + reuse):
+
+```powershell
+# 1) Build instrumented release
+powershell -ExecutionPolicy Bypass -File tools\build-pgo.ps1 -Mode instrument
+
+# 2) Run your gameplay/benchmark capture to produce target\pgo\*.profraw
+
+# 3) Merge profiles (llvm-tools / llvm-profdata required)
+llvm-profdata merge -output target\pgo\larp.profdata target\pgo\*.profraw
+
+# 4) Build profile-optimized release
+powershell -ExecutionPolicy Bypass -File tools\build-pgo.ps1 -Mode optimize
+```
+
 ---
 
 ## Credits and license

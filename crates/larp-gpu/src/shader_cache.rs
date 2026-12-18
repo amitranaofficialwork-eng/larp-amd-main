@@ -37,6 +37,13 @@ static DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PretranslateOutcome {
+    Hit,
+    Translated,
+    Failed,
+}
+
 /// Keeps translated shaders in `dir` from now on.
 /// Where the pixel programs device removals were seen at are kept, beside the translations
 /// (`larp_shader::emit::set_learned_no_live_quads`): one 16-digit hash a line.
@@ -406,6 +413,21 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     translation(container, "shader.dxil", translate)
 }
 
+/// Translates `container` into the on-disk shader cache if missing, dropping
+/// the translated shader immediately. Returns whether the entry was already in
+/// the cache.
+pub(crate) fn pretranslate_host_shader(container: &[u8]) -> PretranslateOutcome {
+    if CACHE.get().is_none() {
+        return PretranslateOutcome::Failed;
+    }
+    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    match translation_outcome(container, "shader.dxil", translate) {
+        (Ok(_), true) => PretranslateOutcome::Hit,
+        (Ok(_), false) => PretranslateOutcome::Translated,
+        (Err(_), _) => PretranslateOutcome::Failed,
+    }
+}
+
 /// The translation of a console shader container with every table constant
 /// view read through the lists (`larp_shader::emit::translate_with_lists`).
 pub(crate) fn host_shader_with_lists(container: &[u8]) -> Result<HostShader, String> {
@@ -426,6 +448,14 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    translation_outcome(container, id, translate).0
+}
+
+fn translation_outcome(
+    container: &[u8],
+    id: &'static str,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> (Result<HostShader, String>, bool) {
     // The screen effects left out of this program ([`postfx_strips`]): set around the
     // translation itself, so every way to it (a cache miss, the retry of an entry that does
     // not read back, no cache) on whatever thread asks for it (a pipeline worker, the prewarm
@@ -433,8 +463,8 @@ fn translation(
     // of this program's entry alone ([`postfx_key`]).
     let strips = postfx_strips(container);
     let translate = |c: &[u8]| larp_shader::emit::with_postfx_strips(strips, || translate(c));
-    let out = match CACHE.get() {
-        Some(cache) => cached(
+    let (out, hit) = match CACHE.get() {
+        Some(cache) => cached_outcome(
             cache,
             id,
             build(),
@@ -444,12 +474,12 @@ fn translation(
             container,
             translate,
         ),
-        None => translate(container),
+        None => (translate(container), false),
     };
     if strips.any() {
         stripped(container, id, strips, &out);
     }
-    out
+    (out, hit)
 }
 
 /// Whether each screen effect is kept, as the settings asked ([`ask_depth_of_field`],
@@ -636,6 +666,19 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    cached_outcome(cache, id, build, wave32, diagnostics, rules, container, translate).0
+}
+
+fn cached_outcome(
+    cache: &Cache,
+    id: &'static str,
+    build: &[u8; 32],
+    wave32: bool,
+    diagnostics: bool,
+    rules: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> (Result<HostShader, String>, bool) {
     // And whether a device removal on this PC put the program on the learned list: keyed per
     // program, so a program learned later costs its own translation, not every one's.
     let learned = larp_shader::emit::learned_takes(container);
@@ -647,28 +690,24 @@ fn cached(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let path = cache
-            .get_or_convert(&converter, &input)
+        let bytes = cache
+            .get_or_convert_bytes(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
-        let bytes = {
-            let _zone = larp_tracy::zone!("shader cache: read");
-            std::fs::read(&path).ok()
-        };
-        if let Some(shader) = bytes.as_deref().and_then(decode) {
+        if let Some(shader) = decode(&bytes) {
             let ran = converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if ran { (&MISSES, "translated and cached") } else { (&HITS, "from the cache") };
             let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
             if !ran && BY_REVISIONS.load(Ordering::Relaxed) && spot_check_due(count) {
-                spot_check(id, container, bytes.as_deref().unwrap_or_default());
+                spot_check(id, container, &bytes);
             }
-            tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
+            tracing::trace!("shader cache: {what}");
+            return (Ok(shader), !ran);
         }
-        tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
-        let _ = std::fs::remove_file(&path);
+        tracing::debug!("shader cache: entry unreadable, translated again");
+        cache.remove(&converter, &input);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    ((converter.translate)(container), false)
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";

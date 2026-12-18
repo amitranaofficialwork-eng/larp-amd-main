@@ -134,6 +134,8 @@ struct List {
     /// Acquire a closed spare host list on reset when `host` was deferred or
     /// detached (`vodka W3-1`). Test hostless shells leave this false.
     host_on_reset: bool,
+    /// True right after detach installs an already-cleared spare state.
+    fresh_state: bool,
     /// With `LARP_DEFER_LISTS=1`/`auto`, of a title's list: its calls written
     /// down ([`thin`]); it has no host list then.
     thin: thin::Front,
@@ -178,8 +180,9 @@ pub(crate) fn tables_done(lists: &[This]) {
             continue;
         }
         // SAFETY: the title passes our lists.
-        let list = unsafe { &*this.cast::<List>() };
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         if !waits_in(list) {
+            list.fresh_state = false;
             list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
         }
     }
@@ -710,6 +713,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        list.fresh_state = true;
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -805,6 +809,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        list.fresh_state = true;
         let start = taken.len();
         for part in earlier {
             taken.push(Detached {
@@ -953,6 +958,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
         host_on_reset: matches!(made, Made::Back),
+        fresh_state: false,
         thin: thin::Front::default(),
     })
 }
@@ -1001,7 +1007,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
-    {
+    let fresh_state = {
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -1013,11 +1019,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         if list.host.is_none() && list.host_on_reset {
             list.host = spare_list();
         }
-    }
+        std::mem::take(&mut list.fresh_state)
+    };
     with_state(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
-        state.reset(pipeline);
+        if fresh_state {
+            state.reset_clean(pipeline);
+        } else {
+            state.reset(pipeline);
+        }
     });
     S_OK
 }
@@ -1954,12 +1965,26 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 #[cfg(feature = "diagnostics")]
 pub(crate) const RECORDING_SHARDS: usize = 32;
 
+#[cfg(feature = "diagnostics")]
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
 /// Recording threads use separate counter shards while the report drains them.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn recording_shard() -> usize {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static NEXT: AtomicUsize = AtomicUsize::new(0);
-    thread_local! { static SHARD: usize = NEXT.fetch_add(1, Relaxed) % RECORDING_SHARDS; }
+    thread_local! {
+        static SHARD: usize = {
+            let seed = NEXT.fetch_add(1, Relaxed) as u64;
+            (splitmix64(seed) as usize) % RECORDING_SHARDS
+        };
+    }
     SHARD.with(|&shard| shard)
 }
 

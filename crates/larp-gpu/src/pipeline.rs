@@ -225,6 +225,24 @@ impl Translated {
 }
 
 impl Shader {
+    /// Whether this container's regular translation is already held in memory.
+    pub(super) fn has_translation(&self) -> bool {
+        self.translated.get().is_some()
+    }
+
+    /// Translates this container into the on-disk shader cache if missing,
+    /// dropping the resulting `HostShader` immediately.
+    pub(super) fn pretranslate_to_cache(&self) -> Option<bool> {
+        if self.container.is_empty() {
+            return None;
+        }
+        match crate::shader_cache::pretranslate_host_shader(&self.container) {
+            crate::shader_cache::PretranslateOutcome::Hit => Some(true),
+            crate::shader_cache::PretranslateOutcome::Translated => Some(false),
+            crate::shader_cache::PretranslateOutcome::Failed => None,
+        }
+    }
+
     /// The translator's rules by hash that apply to it (`larp_shader::emit::rule_names`), for
     /// logs: "none" where none does.
     pub(crate) fn rules_named(&self) -> String {

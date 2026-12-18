@@ -238,6 +238,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
+mod retain;
+
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
@@ -1448,7 +1450,8 @@ fn make_early(hosted: Arc<Hosted>) {
         hosted.early_dealt_with();
         return;
     }
-    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+    let pending = crate::texevents::early_undrained().0;
+    if pending >= EARLY_MOST && !burst_room(pending, hosted.desc()) {
         add(EARLY_HELD_BACK, 1);
         hosted.not_given_early();
         return;
@@ -1466,6 +1469,67 @@ fn make_early(hosted: Arc<Hosted>) {
 }
 
 const EARLY_MOST: u64 = 512;
+
+fn burst_room(pending: u64, desc: &D3D12_RESOURCE_DESC) -> bool {
+    static ENABLE: OnceLock<bool> = OnceLock::new();
+    if !*ENABLE.get_or_init(|| std::env::var("LARP_MIP_BURST").as_deref() == Ok("1"))
+        || pending >= EARLY_MOST * 4
+        || !small_mip(desc)
+    {
+        return false;
+    }
+    pending < early_ceiling(crate::cardmem::growth_room())
+}
+
+fn small_mip(d: &D3D12_RESOURCE_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.DepthOrArraySize == 1
+        && d.SampleDesc.Count == 1
+        && (1..=256).contains(&d.Width)
+        && (1..=256).contains(&d.Height)
+}
+
+fn early_ceiling(room: Option<u64>) -> u64 {
+    EARLY_MOST + (room.unwrap_or(0).saturating_sub(256 << 20) >> 19).min(3 * EARLY_MOST)
+}
+
+#[cfg(test)]
+mod burst_tests {
+    use super::*;
+
+    #[test]
+    fn maker_uses_only_surplus_after_growth_and_admitted_copies() {
+        let reserve = 256 << 20;
+        assert_eq!(early_ceiling(None), 512);
+        assert_eq!(early_ceiling(Some(reserve - (1 << 19))), 512);
+        assert_eq!(early_ceiling(Some(reserve)), 512);
+        assert_eq!(early_ceiling(Some(reserve + (1 << 19) - 1)), 512);
+        assert_eq!(early_ceiling(Some(reserve + (1 << 19))), 513);
+        assert_eq!(early_ceiling(Some(400 << 20)), 800);
+        assert_eq!(early_ceiling(Some(u64::MAX)), 2048);
+    }
+
+    #[test]
+    fn extra_slots_are_only_for_small_single_sample_images() {
+        let mut d = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 128,
+            DepthOrArraySize: 1,
+            ..Default::default()
+        };
+        d.SampleDesc.Count = 1;
+        assert!(small_mip(&d));
+        d.Width = 257;
+        assert!(!small_mip(&d));
+        d.Width = 64;
+        d.DepthOrArraySize = 6;
+        assert!(!small_mip(&d));
+        d.DepthOrArraySize = 1;
+        d.SampleDesc.Count = 4;
+        assert!(!small_mip(&d));
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Given {
@@ -2055,6 +2119,8 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Optional short-lived keep protection to improve cache reuse.
+    retain: retain::Reuse,
 }
 
 impl Store {
@@ -2081,6 +2147,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            self.retain.forget(name);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -2095,6 +2162,7 @@ impl Store {
     /// was read again while another was on its way: shown, not indexed). A
     /// kept one of the name is dropped for it.
     fn enter(&mut self, name: Name, key: [u32; 14], hosted: &Arc<Hosted>, hashes: Option<Arc<Hashes>>) -> bool {
+        self.retain.forget(name);
         if let Some(s) = self.by_name.get(&name) {
             if s.users > 0 {
                 add(NOT_INDEXED, 1);
@@ -2119,11 +2187,13 @@ impl Store {
         }
         let Some(bytes) = s.hosted.bytes() else {
             self.by_name.remove(&name);
+            self.retain.forget(name);
             return;
         };
         self.tick += 1;
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
+        self.retain.note_kept(crate::frame::current(), name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
         self.trim();
@@ -2140,6 +2210,7 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
+        self.retain.gc(frame);
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
@@ -2199,8 +2270,20 @@ impl Store {
     }
 
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+        let name = self.pick_oldest(frame)?;
         self.drop_named(frame, name)
+    }
+
+    fn pick_oldest(&mut self, frame: u64) -> Option<Name> {
+        if self.retain.enabled() {
+            if let Some((&since, &name)) =
+                self.kept.iter().find(|(_, name)| !self.retain.protects(frame, **name))
+            {
+                self.kept.remove(&since);
+                return Some(name);
+            }
+        }
+        self.kept.pop_first().map(|(_, name)| name)
     }
 
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
@@ -2208,6 +2291,7 @@ impl Store {
     /// (LarpCity PR #5691: heap compaction.)
     fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
+        self.retain.forget(name);
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);

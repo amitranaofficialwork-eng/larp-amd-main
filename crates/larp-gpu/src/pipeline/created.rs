@@ -77,6 +77,8 @@ const DRAWN_AGE: u32 = 10;
 const EXTENDED_AGE: u32 = 30;
 const EXTRA_OLDER: usize = 192;
 const EXTRA_QUAD: usize = 512;
+const WARM_START_BUDGET_NUM: usize = 3;
+const WARM_START_BUDGET_DEN: usize = 5;
 
 // The normal path retains only observed stalls beyond the recent draw list.
 // A recurring material may go unused for many launches. Store exact keys,
@@ -608,6 +610,7 @@ pub(super) fn predicted(key: &str) -> bool {
 pub(crate) fn drawn() -> (HashSet<String>, u32) {
     let (kept, session) = drawn_kept();
     let mut keys: HashSet<_> = kept.iter().map(|(key, _)| key.clone()).collect();
+    let warm_limit = warm_start_limit(keys.len(), DRAWN_CAP);
     if keep_slow() {
         let text = replay().map(|h| h.slow.clone()).unwrap_or_else(|| {
             super::blobs::dir().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default()
@@ -615,7 +618,7 @@ pub(crate) fn drawn() -> (HashSet<String>, u32) {
         let before = keys.len();
         let hints = slow_keys(&text, &[]);
         for key in &hints {
-            if keys.len() >= DRAWN_CAP {
+            if keys.len() >= warm_limit {
                 break;
             }
             if !keys.contains(*key) {
@@ -626,7 +629,7 @@ pub(crate) fn drawn() -> (HashSet<String>, u32) {
     }
     if wide_prewarm() {
         let before = keys.len();
-        extend_quad_history(&mut keys, &quad_history(), EXTRA_QUAD, DRAWN_CAP);
+        extend_quad_history(&mut keys, &quad_history(), EXTRA_QUAD, warm_limit);
         let recent = kept.partition_point(|(_, n)| session.saturating_sub(*n) <= DRAWN_AGE);
         tracing::info!(older = kept.len() - recent,
             quad_related = keys.len() - before, total = keys.len(), "pipelines: bounded PSO prewarm");
@@ -642,21 +645,26 @@ pub(crate) fn drawn() -> (HashSet<String>, u32) {
 }
 
 // A quad history line is a base pipeline actually used for a masked draw.
-// Prefer its base (a blocking draw) over the optional mask variant. Only
-// existing, listed pipelines can match these keys. Do not synthesize PSOs
-// or mark these predictions as drawn in a later session.
+// Prefer its base (a blocking draw). Only existing, listed pipelines can
+// match these keys. Do not synthesize extra masked variants here: a variant
+// used in play is already tracked by the real drawn list.
 fn extend_quad_history(keys: &mut HashSet<String>, text: &str, extra: usize, cap: usize) {
     let limit = keys.len().saturating_add(extra).min(cap);
-    for mask in [false, true] {
-        for base in text.lines().rev() {
-            if keys.len() >= limit {
-                return;
-            }
-            if base.len() == 32 && base.bytes().all(|c| c.is_ascii_hexdigit()) {
-                keys.insert(if mask { super::make::quad_key(base) } else { base.to_owned() });
-            }
+    for base in text.lines().rev() {
+        if keys.len() >= limit {
+            return;
+        }
+        if base.len() == 32 && base.bytes().all(|c| c.is_ascii_hexdigit()) {
+            keys.insert(base.to_owned());
         }
     }
+}
+
+fn warm_start_limit(base: usize, cap: usize) -> usize {
+    let base = base.min(cap);
+    let remaining = cap.saturating_sub(base);
+    let extra = remaining.saturating_mul(WARM_START_BUDGET_NUM) / WARM_START_BUDGET_DEN;
+    base.saturating_add(extra)
 }
 
 fn retained_draws(text: &str, extended: bool) -> (Vec<(String, u32)>, u32) {
@@ -916,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn prewarm_prioritizes_real_bases_and_respects_both_caps() {
+    fn prewarm_prioritizes_real_bases_and_skips_synthetic_quad_duplicates() {
         let a = "abcdef0123456789abcdef0123456789";
         let b = "fedcba9876543210fedcba9876543210";
         let text = format!("{a}\n{b}\n{b}\npartial\n{}\n", "x".repeat(32));
@@ -930,9 +938,16 @@ mod tests {
         assert!(selected.contains(a));
         assert!(selected.is_superset(&original));
         extend_quad_history(&mut selected, &text, 8, 8);
-        assert_eq!(selected.len(), 5);
-        assert!(selected.contains(&super::super::make::quad_key(b)));
-        assert!(selected.contains(&super::super::make::quad_key(a)));
+        assert_eq!(selected.len(), 3);
+    }
+
+    #[test]
+    fn warm_start_limit_caps_extra_preloads_to_sixty_percent_of_remaining_budget() {
+        assert_eq!(warm_start_limit(0, 6000), 3600);
+        assert_eq!(warm_start_limit(2000, 6000), 4400);
+        assert_eq!(warm_start_limit(5600, 6000), 5840);
+        assert_eq!(warm_start_limit(6000, 6000), 6000);
+        assert_eq!(warm_start_limit(7000, 6000), 6000);
     }
 
     /// Trace a wait from play.log to the next launch's retained graphics

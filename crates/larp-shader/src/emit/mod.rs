@@ -295,6 +295,7 @@ pub(crate) const FAST_FP: u32 = 512;
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   32768 conservative `dx.op.barrier` fence coalescing (`MEMFENCE`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -338,6 +339,18 @@ fn fast_fp_is_off_by_default_and_can_be_asked_for() {
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn memfence_pass_is_on_by_default_and_can_be_selected() {
+    let pass = bitcode::opt::MEMFENCE;
+    assert_ne!(parse_shader_opt(None) & pass, 0);
+    assert_ne!(parse_shader_opt(Some("invalid")) & pass, 0);
+    assert_eq!(parse_shader_opt(Some("0x8000")), pass);
+    assert_eq!(parse_shader_opt(Some("32768")), pass);
+    assert_eq!(parse_shader_opt(Some("0")), 0);
+    assert_eq!(parse_shader_opt(Some("8191")) & pass, 0);
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

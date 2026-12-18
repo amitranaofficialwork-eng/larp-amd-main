@@ -1465,9 +1465,23 @@ fn end_at(at: u64) {
 /// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
 /// its range of a [`Slab`], live on while a top level or a list holds them.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it keep it until the title writes them again.
-    if let Some(old) = heap_slots().as_mut().and_then(|s| s.built.remove(&at)) {
-        crate::host::retire(old);
+    // The heap slots that show it are remade now (to the empty top level), so
+    // no stale top-level view survives until a later title descriptor write.
+    let remakes: Vec<u64> = {
+        let mut handles = Vec::new();
+        if let Some(s) = heap_slots().as_mut() {
+            if let Some(old) = s.built.remove(&at) {
+                crate::host::retire(old);
+            }
+            for (handle, old) in take_stale_slot_views(&mut s.by_handle, at) {
+                handles.push(handle);
+                crate::host::retire(old);
+            }
+        }
+        handles
+    };
+    for handle in remakes {
+        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2100,6 +2114,39 @@ static HEAP_SLOTS: Mutex<Option<Slots>> = Mutex::new(None);
 
 fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
     HEAP_SLOTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn take_stale_slot_views<T>(by_handle: &mut HashMap<u64, (u64, Option<T>)>, title: u64) -> Vec<(u64, T)> {
+    let mut stale = Vec::new();
+    for (&handle, (at, shown)) in by_handle.iter_mut() {
+        if *at == title
+            && let Some(shown) = shown.take()
+        {
+            stale.push((handle, shown));
+        }
+    }
+    stale
+}
+
+#[cfg(test)]
+mod stale_slot_tests {
+    use super::take_stale_slot_views;
+    use std::collections::HashMap;
+
+    #[test]
+    fn stale_slot_retirement_keeps_registry_entries_but_clears_shown_values() {
+        let mut by_handle: HashMap<u64, (u64, Option<u32>)> = HashMap::from([
+            (10, (5, Some(50))),
+            (11, (5, None)),
+            (12, (7, Some(70))),
+        ]);
+        let mut stale = take_stale_slot_views(&mut by_handle, 5);
+        stale.sort_unstable_by_key(|(h, _)| *h);
+        assert_eq!(stale, vec![(10, 50)]);
+        assert_eq!(by_handle.get(&10), Some(&(5, None)));
+        assert_eq!(by_handle.get(&11), Some(&(5, None)));
+        assert_eq!(by_handle.get(&12), Some(&(7, Some(70))));
+    }
 }
 
 /// Counts: remakes retired (at a build's submission), remakes run (when it finished), slots made

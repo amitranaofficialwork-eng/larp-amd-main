@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::hostmem::Pool;
 
 mod cardwait;
+mod fence_wait;
 mod sweepfree;
 pub(crate) mod sendprep;
 mod constant_copy;
@@ -421,6 +422,55 @@ impl<R: std::borrow::Borrow<ID3D12Resource>> CopyUp<R> {
 }
 
 mod copy_stream;
+
+/// On AMD cards below this VRAM size, `LARP_PACK_COPIES` defaults on.
+const PACK_COPIES_VRAM: u64 = 17 << 30;
+/// Minimum heap-copy batch size for packed small-copy direct emission.
+const PACK_COPIES_MIN_BATCH: usize = 4;
+/// Largest copy treated as "small" by `LARP_PACK_COPIES`.
+const PACK_COPIES_MAX_LEN: u64 = 64 << 10;
+
+fn parse_pack_copies(value: Option<&str>) -> Option<bool> {
+    value.map(|value| {
+        let value = value.trim();
+        value != "0" && !value.eq_ignore_ascii_case("off")
+    })
+}
+
+fn pack_copies_on(host: &Host) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = parse_pack_copies(std::env::var("LARP_PACK_COPIES").ok().as_deref());
+        let vram = host.adapter_memory();
+        let low_amd = host.is_amd() && vram != 0 && vram < PACK_COPIES_VRAM;
+        let on = asked.unwrap_or(low_amd);
+        tracing::info!(
+            on,
+            asked = ?asked,
+            low_amd,
+            vram_mb = vram >> 20,
+            "copy queue: small heap-copy packing (LARP_PACK_COPIES)"
+        );
+        on
+    })
+}
+
+fn packable_small_heap_uploads(n: usize, upload: &impl Fn(usize) -> copy_stream::Upload) -> bool {
+    if n < PACK_COPIES_MIN_BATCH {
+        return false;
+    }
+    let first = upload(0);
+    if first.class != CopyClass::Heap as usize || first.len == 0 || first.len > PACK_COPIES_MAX_LEN {
+        return false;
+    }
+    (1..n).all(|index| {
+        let copy = upload(index);
+        copy.class == CopyClass::Heap as usize
+            && copy.to == first.to
+            && copy.len != 0
+            && copy.len <= PACK_COPIES_MAX_LEN
+    })
+}
 
 /// One upload's surviving destination bytes, `[from, to)`.
 #[derive(Clone, Copy)]
@@ -2620,6 +2670,9 @@ pub(crate) struct HostList {
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     pending_close: std::sync::atomic::AtomicBool,
+    /// True once `clear()` has run (or the list was created closed) and no
+    /// recording or repeat-mark has touched it since.
+    clean: std::sync::atomic::AtomicBool,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
@@ -2710,6 +2763,15 @@ const GPU_TWIN_SYNCED: u8 = 3;
 /// parked by title workers while waiting for a submission to take them.
 const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn parse_defer_close(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn defer_close() -> bool {
+    static DEFER: OnceLock<bool> = OnceLock::new();
+    *DEFER.get_or_init(|| parse_defer_close(std::env::var("LARP_DEFER_CLOSE").ok().as_deref()))
+}
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
 #[cfg(feature = "diagnostics")]
@@ -3845,6 +3907,71 @@ mod scatter_range_tests {
         assert_eq!(checked_scatter_range(MAX_SCATTER_ENTRIES, MAX_SCATTER_ENTRIES + 1), None);
         // Inverted range -> rejected.
         assert_eq!(checked_scatter_range(5, 4), None);
+    }
+}
+
+#[cfg(test)]
+mod copy_pack_tests {
+    use super::{
+        CopyClass, PACK_COPIES_MAX_LEN, PACK_COPIES_MIN_BATCH, copy_stream, packable_small_heap_uploads,
+        parse_pack_copies,
+    };
+
+    fn upload(
+        to: usize,
+        from: usize,
+        at: u64,
+        offset: u64,
+        len: u64,
+        class: CopyClass,
+    ) -> copy_stream::Upload {
+        copy_stream::Upload { to, from, at, offset, len, class: class as usize }
+    }
+
+    #[test]
+    fn pack_copies_toggle_parsing_uses_default_only_when_unset() {
+        assert_eq!(parse_pack_copies(None), None);
+        assert_eq!(parse_pack_copies(Some("0")), Some(false));
+        assert_eq!(parse_pack_copies(Some("off")), Some(false));
+        assert_eq!(parse_pack_copies(Some("1")), Some(true));
+        assert_eq!(parse_pack_copies(Some("yes")), Some(true));
+    }
+
+    #[test]
+    fn packable_small_heap_uploads_need_four_small_heap_copies_into_one_heap() {
+        let uploads = [
+            upload(10, 1, 0, 0, 64, CopyClass::Heap),
+            upload(10, 2, 64, 0, 128, CopyClass::Heap),
+            upload(10, 3, 192, 0, 32, CopyClass::Heap),
+            upload(10, 4, 224, 0, PACK_COPIES_MAX_LEN, CopyClass::Heap),
+        ];
+        assert!(packable_small_heap_uploads(PACK_COPIES_MIN_BATCH, &|i| uploads[i]));
+        assert!(!packable_small_heap_uploads(PACK_COPIES_MIN_BATCH - 1, &|i| uploads[i]));
+    }
+
+    #[test]
+    fn packable_small_heap_uploads_reject_mixed_classes_destinations_or_large_copies() {
+        let mixed_class = [
+            upload(10, 1, 0, 0, 64, CopyClass::Heap),
+            upload(10, 2, 64, 0, 64, CopyClass::Heap),
+            upload(10, 3, 128, 0, 64, CopyClass::Object),
+            upload(10, 4, 192, 0, 64, CopyClass::Heap),
+        ];
+        assert!(!packable_small_heap_uploads(PACK_COPIES_MIN_BATCH, &|i| mixed_class[i]));
+        let mixed_heap = [
+            upload(10, 1, 0, 0, 64, CopyClass::Heap),
+            upload(10, 2, 64, 0, 64, CopyClass::Heap),
+            upload(11, 3, 128, 0, 64, CopyClass::Heap),
+            upload(10, 4, 192, 0, 64, CopyClass::Heap),
+        ];
+        assert!(!packable_small_heap_uploads(PACK_COPIES_MIN_BATCH, &|i| mixed_heap[i]));
+        let too_large = [
+            upload(10, 1, 0, 0, 64, CopyClass::Heap),
+            upload(10, 2, 64, 0, 64, CopyClass::Heap),
+            upload(10, 3, 128, 0, PACK_COPIES_MAX_LEN + 1, CopyClass::Heap),
+            upload(10, 4, 192, 0, 64, CopyClass::Heap),
+        ];
+        assert!(!packable_small_heap_uploads(PACK_COPIES_MIN_BATCH, &|i| too_large[i]));
     }
 }
 
@@ -6880,6 +7007,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
+                if completed.contains(&u64::MAX) {
+                    drop(line);
+                    fail(format_args!("device removed before landing relay flights"));
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -6901,15 +7032,14 @@ fn relay_worker() {
             Ok(items) => host.relay_land(items, &mut fetch),
             Err((queue, target)) => {
                 let waiting = std::time::Instant::now();
-                // SAFETY: the flight's queue's fence and this thread's event.
-                let waited = unsafe {
-                    host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
-                    })
-                };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
+                fence_wait::after_signal(
+                    &host.device,
+                    &host.fences[queue],
+                    target,
+                    event,
+                    queue,
+                    "the relay",
+                );
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
@@ -7745,6 +7875,7 @@ impl Host {
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
+                clean: std::sync::atomic::AtomicBool::new(!open),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
@@ -8408,7 +8539,12 @@ impl Host {
         }
         let upload = |index: usize| copies[index].upload();
         let started = crate::ride::submit_profiling().then(std::time::Instant::now);
-        let plan = copy_stream::prepare(copies.len(), upload);
+        let packed = pack_copies_on(self) && packable_small_heap_uploads(copies.len(), &upload);
+        let plan = if packed {
+            copy_stream::Plan::Direct(copies.len())
+        } else {
+            copy_stream::prepare(copies.len(), upload)
+        };
         if started.is_some() {
             use crate::ride::{self, Metric::*};
             ride::elapsed(started, CopyPlanUs);
@@ -8717,15 +8853,11 @@ impl Host {
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
         let mirror_clock = (profile && !drained.mirrors.is_empty()).then(std::time::Instant::now);
-        for handle in drained.mirrors {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&drained.mirrors, crate::descriptor::host::By::Drain);
         ride::elapsed(mirror_clock, EventMirrorUs);
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
         let remake_clock = (profile && !drained.remakes.is_empty()).then(std::time::Instant::now);
-        for handle in drained.remakes {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain);
         ride::elapsed(remake_clock, EventRemakeUs);
     }
 
@@ -9194,9 +9326,7 @@ impl Host {
         drop(ops);
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
-        }
+        crate::descriptor::remake_batch(&slots, crate::descriptor::host::By::Drain);
         crate::ride::lap(&mut mip_clock, crate::ride::Metric::MipSlotsUs);
     }
 
@@ -10019,11 +10149,19 @@ impl Host {
                 list.Close()?;
                 let graphics = &self.queues[crate::queues::GRAPHICS];
                 crate::paging::execute(graphics, &[Some(list.cast::<ID3D12CommandList>()?)]);
-                graphics.Signal(fence, sent)?;
+                if let Err(e) = graphics.Signal(fence, sent) {
+                    fail(format_args!("could not signal mip readback fence {sent} ({e})"));
+                }
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
-                wait_card(event, "a level read back");
+                fence_wait::after_signal(
+                    &self.device,
+                    fence,
+                    sent,
+                    event,
+                    crate::queues::GRAPHICS,
+                    "a level read back",
+                );
                 Ok(())
             })()
         };
@@ -10177,9 +10315,15 @@ impl Host {
                 let after = *order;
                 drop(order);
                 self.card_sent(crate::queues::GRAPHICS);
-                fence.SetEventOnCompletion(sent, event)?;
                 let waiting = larp_tracy::zone!("wait: the card (card copies fetched)");
-                wait_card(event, "the relay's fetch of card copies");
+                fence_wait::after_signal(
+                    &self.device,
+                    &fence,
+                    sent,
+                    event,
+                    crate::queues::GRAPHICS,
+                    "the relay's fetch of card copies",
+                );
                 drop(waiting);
                 Ok(after)
             })()
@@ -12567,12 +12711,14 @@ impl HostList {
         self.close_native();
     }
 
-    /// Finish the title's recording work on its worker. Keep a bounded
-    /// number of native lists available to the submitter for maintenance
-    /// appended after the title's final command.
+    /// Finish the title's recording work on its worker. Closes eagerly on the
+    /// recording worker by default so `Host::submit` does not serialize list
+    /// closes on the submitting thread; opt in to deferred submitter close
+    /// with `LARP_DEFER_CLOSE=1`.
     pub(crate) fn close_title(&self) {
         self.prepare_close();
-        let can_park = self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
+        let can_park =
+            defer_close() && self.gpu_work.load(Ordering::Relaxed) >= GPU_COMMANDS && late() && !dred_on();
         #[cfg(feature = "diagnostics")]
         let can_park = can_park && crate::capture::folder().is_none() && !crate::passrec::on();
         if can_park
@@ -12639,8 +12785,10 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.finish_pending_close();
-        self.clear();
+        if !self.clean.load(Ordering::Acquire) {
+            self.finish_pending_close();
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -12683,6 +12831,7 @@ impl HostList {
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
+        self.clean.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -12773,6 +12922,7 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+        self.clean.store(true, Ordering::Release);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -13360,6 +13510,7 @@ impl HostList {
 
     /// A submission takes this host list for a title list holding `repeat`.
     pub(crate) fn mark(&self, repeat: Repeat) {
+        self.clean.store(false, Ordering::Relaxed);
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
     }
@@ -18441,6 +18592,18 @@ mod target_views_and_card_before_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn defer_close_defaults_to_eager_worker_close_and_honors_opt_in() {
+        assert!(!parse_defer_close(None));
+        assert!(!parse_defer_close(Some("0")));
+        assert!(!parse_defer_close(Some("false")));
+        assert!(!parse_defer_close(Some("off")));
+        assert!(parse_defer_close(Some("1")));
+        assert!(parse_defer_close(Some("true")));
+        assert!(parse_defer_close(Some("ON")));
+        assert!(parse_defer_close(Some("yes")));
+    }
 
     #[test]
     fn meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work() {

@@ -1345,7 +1345,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = ScratchBuf::take(&SCRATCH_A, size);
+                let mut data = ScratchBuf::take_for_write(&SCRATCH_A, size);
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
                 Ok(size)
@@ -1463,9 +1463,20 @@ struct ScratchBuf {
 }
 
 impl ScratchBuf {
-    fn take(slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>, len: usize) -> Self {
+    /// Takes a reusable scratch vector and sets its visible length to `len`
+    /// without zero-filling. Callers must fully initialize bytes before any
+    /// read of the buffer's contents.
+    fn take_for_write(slot: &'static std::thread::LocalKey<Cell<Vec<u8>>>, len: usize) -> Self {
         let mut buf = slot.with(Cell::take);
-        buf.resize(len, 0);
+        if buf.capacity() < len {
+            buf.reserve(len - buf.capacity());
+        }
+        // SAFETY: every call site writes the full exposed slice before reading
+        // from it (file reads/inflate into the whole slice, then optional
+        // truncation to produced bytes).
+        unsafe {
+            buf.set_len(len);
+        }
         Self { slot, buf }
     }
 
@@ -1513,7 +1524,7 @@ impl Deref for SourceBytes {
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = ScratchBuf::take(&SCRATCH_B, request.intermediate_size as usize);
+        let mut packed = ScratchBuf::take_for_write(&SCRATCH_B, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
         return Ok(SourceBytes::Scratch(packed));
@@ -1641,7 +1652,7 @@ fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = ScratchBuf::take(&SCRATCH_A, size);
+    let mut bytes = ScratchBuf::take_for_write(&SCRATCH_A, size);
     read_into(request, &mut bytes)?;
     Ok(SourceBytes::Scratch(bytes))
 }
@@ -1835,6 +1846,20 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn scratch_buffers_taken_for_write_have_the_requested_length() {
+        let mut a = ScratchBuf::take_for_write(&SCRATCH_A, 64);
+        assert_eq!(a.len(), 64);
+        a[0] = 7;
+        a[63] = 9;
+        a.truncate(8);
+        assert_eq!(a.len(), 8);
+        drop(a);
+
+        let b = ScratchBuf::take_for_write(&SCRATCH_A, 32);
+        assert_eq!(b.len(), 32);
+    }
 
     /// A mip buffer's destination is written whole: what the request does
     /// not bring is zeros, whatever the buffer held before.

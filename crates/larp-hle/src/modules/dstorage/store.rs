@@ -818,7 +818,17 @@ impl Wanted<'_> {
                 return (Vec::new(), None);
             };
             if record.len() < need {
-                record.resize(need, 0);
+                if record.capacity() < need {
+                    record.reserve(need - record.capacity());
+                }
+                // SAFETY: the next call reads exactly `need` bytes from disk
+                // into `record[..need]` before any read of those bytes. On a
+                // read failure, `read == false` short-circuits all content
+                // checks and the buffer is returned/discarded without exposing
+                // unread bytes.
+                unsafe {
+                    record.set_len(need);
+                }
             }
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
             (record, Some(ok))

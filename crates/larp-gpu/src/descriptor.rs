@@ -307,6 +307,21 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
 }
 
+/// Makes host slots for all `handles` again, preserving order.
+///
+/// Adjacent duplicates are skipped because repeated remakes of the same handle
+/// are equivalent during one drain window.
+pub(crate) fn remake_batch(handles: &[u64], by: host::By) {
+    let mut last = None;
+    for &handle in handles {
+        if last == Some(handle) {
+            continue;
+        }
+        remake(handle, by);
+        last = Some(handle);
+    }
+}
+
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
@@ -1414,6 +1429,19 @@ const STRIPE_PARKED: u64 = 1 << 16;
 const STRIPE_WRITERS: u64 = STRIPE_PARKED - 1;
 const STRIPE_DONE: u64 = STRIPE_PARKED << 1;
 
+#[inline]
+fn descriptor_park_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DESCRIPTOR_PARK")
+            .map(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                !matches!(v.as_str(), "0" | "off" | "false" | "no")
+            })
+            .unwrap_or(true)
+    })
+}
+
 /// The stripe of the record at `handle`: by its 32-byte slot.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     let slot = (handle >> 5) as usize;
@@ -1517,7 +1545,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             // Park only against an observed active writer. On a wake (or
             // a failed registration) retry immediately, without a second
             // 1 ms sleep. A racing completed write needs no wake-up.
-            if before & STRIPE_WRITERS != 0 {
+            if descriptor_park_enabled() && before & STRIPE_WRITERS != 0 {
                 wait_for_writer(stripe, before);
                 #[cfg(test)]
                 read_tests::waited();

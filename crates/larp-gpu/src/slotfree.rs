@@ -54,9 +54,12 @@
 //! compare-and-exchange loop on the pool's globals and may run on any
 //! thread.
 
+mod pace;
+
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use std::time::Instant;
 
 /// Frames the submit thread must have begun since a free before its stamp
 /// is taken (module comment).
@@ -82,6 +85,7 @@ struct Queue {
     /// Advancing this cursor avoids rescanning thousands of already-stamped
     /// entries on every `defer` / `send`.
     stamped: usize,
+    pace: pace::Budget,
 }
 
 impl Queue {
@@ -89,6 +93,7 @@ impl Queue {
         Self {
             entries: VecDeque::new(),
             stamped: 0,
+            pace: pace::Budget::new(),
         }
     }
 
@@ -96,11 +101,15 @@ impl Queue {
         self.entries.push_back(Waiting { slot, frame, stamp: 0 });
     }
 
-    /// Stamps newly eligible entries starting at `self.stamped` and drains all
-    /// entries whose wait is over (or that exceed `LIMIT`).
+    #[cfg(test)]
     fn take_ready(&mut self, frame: u64, started: u64, finished: u64) -> (Vec<u64>, u64, u64) {
+        self.stamp(frame, started);
+        self.take_stamped(frame, finished, usize::MAX)
+    }
+
+    fn stamp(&mut self, frame: u64, started: u64) {
         if self.entries.is_empty() {
-            return (Vec::new(), 0, 0);
+            return;
         }
         // Oldest first, so the frames and the stamps rise along the queue.
         let stamp_value = started.max(1);
@@ -111,12 +120,19 @@ impl Queue {
             w.stamp = stamp_value;
             self.stamped += 1;
         }
+    }
+
+    fn eligible(&self, finished: u64) -> bool {
+        self.stamped != 0 && self.entries[0].stamp <= finished
+    }
+
+    fn take_stamped(&mut self, frame: u64, finished: u64, limit: usize) -> (Vec<u64>, u64, u64) {
         let mut ready = Vec::new();
         let mut early = 0u64;
         let mut waited_frames = 0u64;
         while let Some(w) = self.entries.front() {
             let over = self.entries.len() > LIMIT;
-            if !over && (w.stamp == 0 || finished < w.stamp) {
+            if !over && (ready.len() >= limit || w.stamp == 0 || finished < w.stamp) {
                 break;
             }
             let was_stamped = w.stamp != 0;
@@ -210,50 +226,69 @@ pub fn defer(slot: u64) {
     FRAME[DEFERRED].fetch_add(1, Relaxed);
     #[cfg(feature = "diagnostics")]
     WAITING.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(slot);
+    drain(PUSH.load(Relaxed), Some(slot));
+}
+
+/// Returns eligible slots. When pacing is enabled, both callers share the
+/// same soft per-frame budget.
+pub(crate) fn send() {
     let push = PUSH.load(Relaxed);
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        let frame = crate::frame::current();
-        q.push(slot, frame);
-        MOST.fetch_max(q.entries.len() as u64, Relaxed);
-        let out = if push != 0 {
-            let (started, finished) = (crate::host::started(), crate::host::finished());
-            q.take_ready(frame, started, finished)
-        } else {
-            (Vec::new(), 0, 0)
-        };
-        HAS_WAITING.store(!q.entries.is_empty(), Release);
-        out
-    };
-    if push != 0 {
-        finish_send(push, ready, early, waited_frames);
+    if push != 0 && HAS_WAITING.load(Acquire) {
+        drain(push, None);
     }
 }
 
-/// Pushes the slots whose wait is over (module comment), each after the
-/// layer's hold on its host slot is ended; from [`defer`] and once a
-/// submission (`Host::submit`). The holds are ended outside the queue's
-/// lock: ending one takes the registry's lock and makes the host slot.
-pub(crate) fn send() {
-    let push = PUSH.load(Relaxed);
-    if push == 0 || !HAS_WAITING.load(Acquire) {
+fn drain(push: usize, insert: Option<u64>) {
+    let paced = pace::enabled();
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let frame = crate::frame::current();
+    if let Some(slot) = insert {
+        q.push(slot, frame);
+        MOST.fetch_max(q.entries.len() as u64, Relaxed);
+        HAS_WAITING.store(true, Release);
+    }
+    if q.entries.is_empty() {
+        HAS_WAITING.store(false, Release);
         return;
     }
-    let (ready, early, waited_frames) = {
-        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-            return;
-        }
-        let frame = crate::frame::current();
-        let (started, finished) = (crate::host::started(), crate::host::finished());
-        let out = q.take_ready(frame, started, finished);
-        if q.entries.is_empty() {
-            HAS_WAITING.store(false, Release);
-        }
-        out
+    if push == 0 {
+        return;
+    }
+    q.stamp(frame, crate::host::started());
+    let finished = crate::host::finished();
+    if !q.eligible(finished) && q.entries.len() <= LIMIT {
+        return;
+    }
+    let depth = q.entries.len();
+    let age = frame.saturating_sub(q.entries[0].frame);
+    let permit = if paced {
+        q.pace.claim(frame, depth, age)
+    } else {
+        pace::Permit::Unlimited
     };
-    finish_send(push, ready, early, waited_frames);
+    if permit == pace::Permit::Busy && depth <= LIMIT {
+        return;
+    }
+    let mut left = q.stamped;
+    loop {
+        let (ready, early, waited_frames) = q.take_stamped(frame, finished, permit.limit().min(left));
+        HAS_WAITING.store(!q.entries.is_empty(), Release);
+        drop(q);
+        let count = ready.len();
+        let clock = paced.then(Instant::now);
+        finish_send(push, ready, early, waited_frames);
+        let cost = clock.map_or(0, |t| t.elapsed().as_nanos() as u64);
+        if !permit.owns_budget() {
+            break;
+        }
+        q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        left = left.saturating_sub(count);
+        let more = left != 0 && q.eligible(finished) && crate::frame::current() == frame;
+        let again = more && insert.is_none() && permit == pace::Permit::Normal;
+        if !q.pace.charge(cost, again) {
+            break;
+        }
+    }
 }
 
 fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {

@@ -441,16 +441,25 @@ struct Bits<'a> {
     data: &'a [u8],
     pos: usize,
     end: usize,
+    /// 64-bit lookahead word for `data[cache_byte..cache_byte+8]` (tail-padded with zeroes).
+    cache: u64,
+    cache_byte: usize,
+    cache_valid: bool,
 }
 
 impl Bits<'_> {
     #[inline(always)]
-    fn peek32(&self) -> u32 {
+    fn peek32(&mut self) -> u32 {
         let byte = self.pos >> 3;
         let shift = self.pos & 7;
+        if self.cache_valid && self.cache_byte == byte {
+            return ((self.cache << shift) >> 32) as u32;
+        }
         if let Some(chunk) = self.data.get(byte..byte + 8) {
-            let raw = u64::from_be_bytes(chunk.try_into().unwrap());
-            ((raw << shift) >> 32) as u32
+            self.cache = u64::from_be_bytes(chunk.try_into().unwrap());
+            self.cache_byte = byte;
+            self.cache_valid = true;
+            ((self.cache << shift) >> 32) as u32
         } else {
             self.peek32_tail(byte, shift)
         }
@@ -458,14 +467,16 @@ impl Bits<'_> {
 
     #[cold]
     #[inline(never)]
-    fn peek32_tail(&self, byte: usize, shift: usize) -> u32 {
+    fn peek32_tail(&mut self, byte: usize, shift: usize) -> u32 {
         let mut buf = [0u8; 8];
         if let Some(tail) = self.data.get(byte..) {
             let n = tail.len().min(8);
             buf[..n].copy_from_slice(&tail[..n]);
         }
-        let raw = u64::from_be_bytes(buf);
-        ((raw << shift) >> 32) as u32
+        self.cache = u64::from_be_bytes(buf);
+        self.cache_byte = byte;
+        self.cache_valid = true;
+        ((self.cache << shift) >> 32) as u32
     }
 
     #[inline(always)]
@@ -1129,6 +1140,9 @@ impl Decoder {
             // would never let a stereo tile header overread, and its loop
             // takes no subframe on zero bits, so it would spin for good.
             end: bits.min(data.len().saturating_mul(8)),
+            cache: 0,
+            cache_byte: 0,
+            cache_valid: false,
         };
         let len = b.read(LENGTH_BITS) as usize;
         let result = self.frame(&mut b, len);
@@ -1695,6 +1709,18 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
     let len = block.len() / 2;
     let (b0, b1) = block[..len * 2].split_at_mut(len);
     let (w0, w1) = window[..len * 2].split_at(len);
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if len >= 8 && use_avx2_fma_window_overlap() {
+        // SAFETY: CPU feature detection above matches this function's required target features.
+        unsafe {
+            window_overlap_avx2_fma(b0, b1, w0, w1);
+        }
+        return;
+    }
+    window_overlap_scalar(b0, b1, w0, w1);
+}
+
+fn window_overlap_scalar(b0: &mut [f32], b1: &mut [f32], w0: &[f32], w1: &[f32]) {
     for (((s0, s1), &wi), &wj) in b0
         .iter_mut()
         .zip(b1.iter_mut().rev())
@@ -1704,6 +1730,59 @@ fn window_overlap(block: &mut [f32], window: &[f32]) {
         let (a, b) = (*s0, *s1);
         *s0 = a * wj - b * wi;
         *s1 = a * wi + b * wj;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn use_avx2_fma_window_overlap() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn window_overlap_avx2_fma(b0: &mut [f32], b1: &mut [f32], w0: &[f32], w1: &[f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let n = b0.len().min(b1.len()).min(w0.len()).min(w1.len());
+    // SAFETY: this function is entered only on AVX2+FMA hosts.
+    let reverse = unsafe { _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0) };
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let tail = n - i;
+        // SAFETY: loop bounds guarantee each 8-lane unaligned load/store is in-bounds.
+        let (a, b_chunk, wi, wj_chunk) = unsafe {
+            (
+                _mm256_loadu_ps(b0.as_ptr().add(i)),
+                _mm256_loadu_ps(b1.as_ptr().add(tail - 8)),
+                _mm256_loadu_ps(w0.as_ptr().add(i)),
+                _mm256_loadu_ps(w1.as_ptr().add(tail - 8)),
+            )
+        };
+        // SAFETY: same feature guard as above.
+        let (out0, out1_store) = unsafe {
+            let b = _mm256_permutevar8x32_ps(b_chunk, reverse);
+            let wj = _mm256_permutevar8x32_ps(wj_chunk, reverse);
+            let awj = _mm256_mul_ps(a, wj);
+            let out0 = _mm256_fnmadd_ps(b, wi, awj);
+            let awi = _mm256_mul_ps(a, wi);
+            let out1 = _mm256_fmadd_ps(b, wj, awi);
+            (out0, _mm256_permutevar8x32_ps(out1, reverse))
+        };
+        // SAFETY: same bounds as loads above.
+        unsafe {
+            _mm256_storeu_ps(b0.as_mut_ptr().add(i), out0);
+            _mm256_storeu_ps(b1.as_mut_ptr().add(tail - 8), out1_store);
+        }
+        i += 8;
+    }
+    for j in i..n {
+        let k = n - 1 - j;
+        let (a, b, wi, wj) = (b0[j], b1[k], w0[j], w1[k]);
+        b0[j] = a * wj - b * wi;
+        b1[k] = a * wi + b * wj;
     }
 }
 
@@ -1999,9 +2078,77 @@ mod tests {
                     data: &data,
                     pos: 0,
                     end: 32,
+                    cache: 0,
+                    cache_byte: 0,
+                    cache_valid: false,
                 };
                 let got_sym = t.read(&mut bits);
                 assert_eq!((got_sym, bits.pos), (exp_sym, exp_len as usize), "v={v:#010x}");
+            }
+        }
+    }
+
+    fn read_bits_reference(data: &[u8], pos: usize, n: u32) -> u32 {
+        (0..n as usize).fold(0u32, |acc, i| {
+            let at = pos + i;
+            let bit = data
+                .get(at / 8)
+                .map_or(0, |byte| (byte >> (7 - at % 8)) & 1);
+            (acc << 1) | u32::from(bit)
+        })
+    }
+
+    #[test]
+    fn cached_lookahead_bits_match_reference_reads() {
+        let data: Vec<u8> = (0..96).map(|i| (i as u8).wrapping_mul(73).wrapping_add(19)).collect();
+        let widths = [0u32, 1, 2, 3, 5, 7, 9, 13, 17, 24, 31];
+        for start in (0..200).step_by(5) {
+            let mut bits = Bits {
+                data: &data,
+                pos: start,
+                end: data.len() * 8,
+                cache: 0,
+                cache_byte: 0,
+                cache_valid: false,
+            };
+            for &n in &widths {
+                let want = read_bits_reference(&data, bits.pos, n);
+                let got = bits.read(n);
+                assert_eq!(got, want, "start={start} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn avx2_fma_window_overlap_matches_scalar() {
+        if !use_avx2_fma_window_overlap() {
+            return;
+        }
+        for len in [128usize, 256, 512] {
+            let window = sine_window(len);
+            let source: Vec<f32> = (0..len)
+                .map(|i| {
+                    let a = ((i * 7919) % 97) as f32 - 48.0;
+                    let b = ((i * 3571) % 89) as f32 - 44.0;
+                    (a * 0.125).sin() + b * 0.03125
+                })
+                .collect();
+            let mut scalar = source.clone();
+            let mut simd = source;
+            let half = len / 2;
+            let (sb0, sb1) = scalar[..len].split_at_mut(half);
+            let (sw0, sw1) = window[..len].split_at(half);
+            window_overlap_scalar(sb0, sb1, sw0, sw1);
+            let (vb0, vb1) = simd[..len].split_at_mut(half);
+            let (vw0, vw1) = window[..len].split_at(half);
+            // SAFETY: feature detection above guarantees AVX2+FMA availability.
+            unsafe {
+                window_overlap_avx2_fma(vb0, vb1, vw0, vw1);
+            }
+            for (i, (&a, &b)) in simd.iter().zip(&scalar).enumerate() {
+                let tol = 2e-6 * (1.0 + b.abs());
+                assert!((a - b).abs() <= tol, "len={len} i={i}: simd={a} scalar={b}");
             }
         }
     }
@@ -2131,6 +2278,9 @@ mod tests {
                     data: &vlc_buf,
                     pos: (step * 17) % ((vlc_buf.len() - 8) * 8),
                     end: vlc_buf.len() * 8,
+                    cache: 0,
+                    cache_byte: 0,
+                    cache_valid: false,
                 };
                 for t in tables {
                     sum = sum.wrapping_add(i64::from(t.read(&mut b)));
