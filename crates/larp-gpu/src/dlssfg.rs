@@ -2291,8 +2291,9 @@ fn present_on(swap_chain: &IDXGISwapChain3) {
     let started = Instant::now();
     #[cfg(windows)]
     crate::antilag::before_present(swap_chain);
+    let (interval, flags) = crate::host::present_params();
     // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-    crate::host::presented(unsafe { swap_chain.Present(0, crate::host::present_flags()) });
+    crate::host::presented(unsafe { swap_chain.Present(interval, flags) });
     note_wait(0, started.elapsed());
     PRESENTED.fetch_add(1, Relaxed);
     shown_pacing();

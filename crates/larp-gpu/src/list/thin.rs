@@ -27,8 +27,10 @@
 //! tables, constants, upload memory, indirect arguments) must stay as it is
 //! until the list has run. What D3D12 reads at the call is copied at the
 //! call: the arrays and structures passed, and the render target, depth and
-//! clear views, whose slots may be written again right after. What the
-//! title's thread told us just before the call (a table it filled,
+//! clear views, whose slots may be written again right after. A copied view
+//! still contains a title resource pointer. Pin it before publishing the
+//! chunk, until translation has transferred ownership to the host list.
+//! What the title's thread told us just before the call (a table it filled,
 //! `crate::tablefill::noted`; a root view's size, `crate::rootsize`) is
 //! taken at the call. A rewrite of a global block's table, once a frame,
 //! excludes draws taking snapshots of that table until the rewrite ends
@@ -520,7 +522,7 @@ impl Recording {
         if done() {
             return;
         }
-        let _demand = (priority_mode() == PriorityMode::Demand).then(DemandGuard::enter);
+        let _demand = DemandGuard::enter();
         loop {
             if done() {
                 return;
@@ -693,22 +695,63 @@ impl Drop for DemandGuard {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) fn has_waiters() -> bool {
+    DEMAND_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
     Demand,
+    DemandHighest,
     Above,
     Highest,
 }
 
+fn priority_mode_from(val: Option<&str>) -> PriorityMode {
+    match val.map(str::trim) {
+        Some(v) if matches!(v, "0" | "off" | "OFF") || v.eq_ignore_ascii_case("normal") => PriorityMode::Normal,
+        Some(v) if v.eq_ignore_ascii_case("demand") => PriorityMode::Demand,
+        Some(v)
+            if v.eq_ignore_ascii_case("demand-highest") || v.eq_ignore_ascii_case("above-demand") =>
+        {
+            PriorityMode::DemandHighest
+        }
+        Some(v) if v == "2" || v.eq_ignore_ascii_case("highest") => PriorityMode::Highest,
+        _ => PriorityMode::Above,
+    }
+}
+
 fn priority_mode() -> PriorityMode {
     static MODE: std::sync::OnceLock<PriorityMode> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim) {
-        Some("0" | "off" | "normal" | "OFF" | "NORMAL") => PriorityMode::Normal,
-        Some("demand" | "DEMAND") => PriorityMode::Demand,
-        Some("2" | "highest" | "HIGHEST") => PriorityMode::Highest,
-        Some("1" | "above" | "ABOVE") | _ => PriorityMode::Above,
-    })
+    *MODE.get_or_init(|| priority_mode_from(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+}
+
+fn thin_boost_enabled_from(val: Option<&str>) -> bool {
+    matches!(
+        val.map(str::trim),
+        Some("1" | "on" | "ON" | "true" | "TRUE" | "highest" | "HIGHEST")
+    )
+}
+
+fn thin_boost_enabled() -> bool {
+    static BOOST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BOOST.get_or_init(|| thin_boost_enabled_from(std::env::var("LARP_THIN_BOOST").ok().as_deref()))
+}
+
+fn demand_priority_for(mode: PriorityMode, boost: bool, waiters: usize) -> i32 {
+    match mode {
+        PriorityMode::Normal => 0,
+        PriorityMode::Demand => i32::from(waiters > 0),
+        PriorityMode::DemandHighest => if waiters > 0 { 2 } else { 0 },
+        PriorityMode::Above => if boost && waiters > 0 { 2 } else { 1 },
+        PriorityMode::Highest => 2,
+    }
+}
+
+fn uses_demand_stepping(mode: PriorityMode, boost: bool) -> bool {
+    matches!(mode, PriorityMode::Demand | PriorityMode::DemandHighest)
+        || (mode == PriorityMode::Above && boost)
 }
 
 fn set_current_thread_priority(level: i32) {
@@ -719,14 +762,15 @@ fn set_current_thread_priority(level: i32) {
     }
 }
 
-/// In [`PriorityMode::Demand`], run translators at normal priority while
-/// ahead of submissions so title job workers are not preempted on 6C/12T CPUs,
-/// stepping up to `ABOVE_NORMAL` only while a caller blocks in [`Recording::wait`].
+/// Step translator priority up transiently while a caller blocks in
+/// [`Recording::wait`], and relax back to the idle level when caught up.
 fn sync_demand_priority() {
-    if priority_mode() != PriorityMode::Demand || !TRANSLATOR.get() {
+    let mode = priority_mode();
+    let boost = thin_boost_enabled();
+    if !uses_demand_stepping(mode, boost) || !TRANSLATOR.get() {
         return;
     }
-    let want = i32::from(DEMAND_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    let want = demand_priority_for(mode, boost, DEMAND_WAITERS.load(std::sync::atomic::Ordering::Relaxed));
     if CUR_PRIORITY.get() != want {
         set_current_thread_priority(want);
         CUR_PRIORITY.set(want);
@@ -761,6 +805,7 @@ fn priority() -> Option<(i32, &'static str)> {
     match priority_mode() {
         PriorityMode::Normal => None,
         PriorityMode::Demand => Some((0, "demand")),
+        PriorityMode::DemandHighest => Some((0, "demand-highest")),
         PriorityMode::Above => Some((1, "above normal")),
         PriorityMode::Highest => Some((2, "highest")),
     }
@@ -770,6 +815,7 @@ fn start() {
     let n = threads();
     let priority = priority();
     let mode = priority_mode();
+    let boost = thin_boost_enabled();
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -795,9 +841,10 @@ fn start() {
                         if let Some(r) = ready.pop_front() {
                             break r;
                         }
-                        if mode == PriorityMode::Demand && CUR_PRIORITY.get() != 0 {
-                            set_current_thread_priority(0);
-                            CUR_PRIORITY.set(0);
+                        let idle = demand_priority_for(mode, boost, 0);
+                        if uses_demand_stepping(mode, boost) && CUR_PRIORITY.get() != idle {
+                            set_current_thread_priority(idle);
+                            CUR_PRIORITY.set(idle);
                         }
                         ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner());
                     }
@@ -1229,13 +1276,21 @@ fn at_or<T>(w: &[u64], from: usize) -> *const T {
 /// A render target or depth view's record: as large as `RtvRecord` (the
 /// title's view slots are 128 bytes apart).
 const RECORD: usize = size_of::<crate::descriptor::RtvRecord>().div_ceil(8);
-fn record(handle: u64) -> [u64; RECORD] {
+fn record(
+    front: &mut Front,
+    handle: u64,
+    read: fn(u64) -> Option<crate::descriptor::RtvRecord>,
+) -> [u64; RECORD] {
     let mut words = [0u64; RECORD];
-    if handle != 0 {
-        // SAFETY: a view slot the title passes (larger than a record).
+    if let Some(view) = read(handle) {
+        // Use the same tagged snapshot for both the reference and the stream.
+        // put_with can hand the chunk to a translator before returning.
+        front.retain(view.resource);
+        // SAFETY: RtvRecord is repr(C), plain initialized words and a pointer.
+        // The destination is rounded up to a whole number of words.
         unsafe {
             std::ptr::copy_nonoverlapping(
-                handle as *const u8,
+                std::ptr::from_ref(&view).cast::<u8>(),
                 words.as_mut_ptr().cast(),
                 size_of::<crate::descriptor::RtvRecord>(),
             )
@@ -1468,6 +1523,7 @@ extern "system" fn vertex_buffers(this: This, start: u32, count: u32, views: *co
     );
 }
 extern "system" fn targets(this: This, count: u32, handles: *const u64, one_range: i32, depth: *const u64) {
+    let f = front(this);
     let count = if handles.is_null() { 0 } else { (count as usize).min(8) };
     // SAFETY: the title passes a handle or null.
     let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
@@ -1478,11 +1534,11 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
         // of views 128 bytes apart.
         let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
         present |= u64::from(handle != 0) << i;
-        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
+        records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(f, handle, crate::descriptor::rtv_record));
     }
-    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(depth));
+    records[count * RECORD..(count + 1) * RECORD].copy_from_slice(&record(f, depth, crate::descriptor::dsv_record));
     let records = &records[..(count + 1) * RECORD];
-    front(this).put_with(
+    f.put_with(
         TARGETS,
         &[count as u64, present, u64::from(depth != 0)],
         &[bytes_of(records.as_ptr(), records.len())],
@@ -1493,8 +1549,9 @@ extern "system" fn clear_rtv(this: This, handle: u64, color: *const [f32; 4], co
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
-    let view = record(handle);
-    front(this).put_with(
+    let f = front(this);
+    let view = record(f, handle, crate::descriptor::rtv_record);
+    f.put_with(
         CLEAR_RTV,
         &[u64::from(count)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(color, 1), bytes_of(rects, count as usize)],
@@ -1513,8 +1570,9 @@ extern "system" fn clear_dsv(
         return;
     }
     let count = if rects.is_null() { 0 } else { count };
-    let view = record(handle);
-    front(this).put_with(
+    let f = front(this);
+    let view = record(f, handle, crate::descriptor::dsv_record);
+    f.put_with(
         CLEAR_DSV,
         &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
@@ -1906,6 +1964,7 @@ mod table_lock_tests {
 #[cfg(test)]
 mod upload_tests {
     use super::super::*;
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     fn closed_list() -> Box<List> {
         let mut list = Box::new(List {
@@ -1945,6 +2004,165 @@ mod upload_tests {
         unsafe { std::ptr::write_bytes(place, 0xab, 100) };
         assert_eq!(list.thin.unrecorded.len(), 1);
         assert!(list.thin.words.is_empty(), "nothing is written down on a closed list");
+    }
+
+    #[test]
+    fn deferred_views_ignore_wrong_tags_and_preserve_typed_null_slots() {
+        let mut list = closed_list();
+        list.thin.begin(0, std::ptr::null());
+        let mut slot = [0u64; 16];
+        let handle = slot.as_mut_ptr() as u64;
+        let desc = [28, 4, 0, 0, 0, 0];
+        crate::descriptor::create_rtv(std::ptr::null(), std::ptr::null(), &desc, handle);
+        let view = super::record(&mut list.thin, handle, crate::descriptor::rtv_record);
+        let mismatch = super::record(&mut list.thin, handle, crate::descriptor::dsv_record);
+        assert_eq!(mismatch, [0; super::RECORD]);
+        slot.fill(0);
+        let saved = crate::descriptor::rtv_record(view.as_ptr() as u64).unwrap();
+        assert!(saved.resource.is_null());
+        assert_eq!(saved.desc().unwrap().Format.0, 28);
+        assert!(list.thin.refs.is_empty());
+    }
+
+    fn test_target(drops: &Arc<AtomicUsize>) -> This {
+        #[repr(C)]
+        struct Target {
+            object: Object,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for Target {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        extern "system" fn release(this: This) -> u32 {
+            object::release_boxed::<Target>(this)
+        }
+        static TABLE: Table<8> = {
+            let mut f = object::missing_table::<{ object::RESOURCE }, 8>();
+            f[2] = release as *const ();
+            Table(f)
+        };
+        let ptr = Box::into_raw(Box::new(Target {
+            object: Object::new(&TABLE),
+            drops: drops.clone(),
+        })).cast_const().cast::<Object>();
+        object::add_ref(ptr);
+        ptr
+    }
+
+    #[test]
+    fn deferred_target_and_clear_snapshots_keep_resources_through_handoff() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let mut slots = [[0u64; 16]; 5];
+        let targets: [This; 5] = std::array::from_fn(|i| {
+            let ptr = test_target(&drops);
+            let create = if matches!(i, 2 | 4) {
+                crate::descriptor::create_dsv
+            } else {
+                crate::descriptor::create_rtv
+            };
+            create(std::ptr::null(), ptr, std::ptr::null(), slots[i].as_mut_ptr() as u64);
+            ptr
+        });
+        let mut list = closed_list();
+        let this: This = std::ptr::from_mut(&mut *list).cast();
+        list.thin.begin(0, std::ptr::null());
+        let recording = list.thin.recording.as_ref().unwrap().clone();
+        // Simulate a busy translator without starting a worker or creating a device.
+        super::held(&recording.inner).scheduled = true;
+        let handles = slots.each_ref().map(|slot| slot.as_ptr() as u64);
+        super::targets(this, 2, handles.as_ptr(), 1, &handles[2]);
+        super::clear_rtv(this, handles[3], &[0.0; 4], 0, std::ptr::null());
+        super::clear_dsv(this, handles[4], 1, 1.0, 0, 0, std::ptr::null());
+        slots.fill([0; 16]);
+        list.thin.hand_over();
+        for target in targets {
+            // SAFETY: release the title reference created by test_target.
+            unsafe { super::com_release(target) };
+        }
+        assert_eq!(drops.load(Ordering::Relaxed), 0, "translator still needs the five resources");
+        list.thin.leave();
+        assert_eq!(drops.load(Ordering::Relaxed), 0, "queued chunks still own the references");
+        drop(recording);
+        assert_eq!(drops.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
+    fn deferred_views_survive_concurrent_recording_reset_and_close() {
+        use std::sync::mpsc::sync_channel;
+
+        let mut counts = [const { Vec::new() }; 6];
+        std::thread::scope(|scope| {
+            for worker_counts in &mut counts {
+                let (send, receive) = sync_channel::<Arc<super::Recording>>(2);
+                scope.spawn(move || {
+                    for recording in receive {
+                        // Supply a hostless back list. The normal factory creates a device.
+                        // Only this worker runs the recording and the front never waits on it.
+                        super::held(&recording.inner).back = Box::into_raw(closed_list()) as usize;
+                        recording.run();
+                        let mut inner = super::held(&recording.inner);
+                        // SAFETY: take our Box back before Recording::drop can pool it.
+                        let back = std::mem::take(&mut inner.back);
+                        unsafe { drop(Box::from_raw(back as *mut List)) };
+                        assert!(recording.done() && inner.closed && inner.refs.is_empty());
+                        let handed = recording.handed.load(Ordering::Acquire);
+                        assert!(handed >= 2);
+                        assert_eq!(recording.translated.load(Ordering::Acquire), handed);
+                    }
+                });
+                scope.spawn(move || {
+                    let mut list = closed_list();
+                    for round in 0..256 {
+                        let drops = Arc::new(AtomicUsize::new(0));
+                        let color = test_target(&drops);
+                        let depth = test_target(&drops);
+                        let mut slots = [[0u64; 16]; 2];
+                        let [rtv, dsv] = slots.each_mut().map(|s| s.as_mut_ptr() as u64);
+                        crate::descriptor::create_rtv(std::ptr::null(), color, std::ptr::null(), rtv);
+                        crate::descriptor::create_dsv(std::ptr::null(), depth, std::ptr::null(), dsv);
+                        list.thin.begin(0, std::ptr::null());
+                        let recording = list.thin.recording.as_ref().unwrap().clone();
+                        super::held(&recording.inner).scheduled = true;
+                        let this: This = std::ptr::from_mut(&mut *list).cast();
+                        super::targets(this, 1, &rtv, 0, &dsv);
+                        // Cross a chunk boundary with a repeated reference, then
+                        // alternate resources so both queued and local holds exist.
+                        for _ in 0..48 {
+                            super::clear_rtv(this, rtv, &[0.0; 4], 0, std::ptr::null());
+                        }
+                        super::clear_dsv(this, dsv, 1, 1.0, 0, 0, std::ptr::null());
+                        slots.fill([0; 16]);
+                        let abandon = round % 3 == 0;
+                        let race = round % 3 == 1;
+                        if !abandon {
+                            list.thin.close();
+                            list.thin.submitted = true;
+                        }
+                        if race {
+                            send.send(recording.clone()).unwrap();
+                        }
+                        // SAFETY: the title still owns one reference to each.
+                        unsafe {
+                            super::com_release(color);
+                            super::com_release(depth);
+                        }
+                        if !race {
+                            assert_eq!(drops.load(Ordering::Relaxed), 0);
+                            if !abandon {
+                                send.send(recording).unwrap();
+                            }
+                        }
+                        list.thin.leave();
+                        worker_counts.push(drops);
+                    }
+                });
+            }
+        });
+        for drops in counts.into_iter().flatten() {
+            assert_eq!(drops.load(Ordering::Relaxed), 2, "both targets must be destroyed exactly once");
+        }
     }
 
     #[test]
@@ -1997,5 +2215,21 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn demand_priority_boosts_blocked_waiters_and_restores_idle_level() {
+        assert_eq!(super::priority_mode_from(None), super::PriorityMode::Above);
+        assert_eq!(super::priority_mode_from(Some("demand-highest")), super::PriorityMode::DemandHighest);
+        assert!(!super::thin_boost_enabled_from(None));
+        assert!(super::thin_boost_enabled_from(Some("1")));
+        assert!(!super::thin_boost_enabled_from(Some("0")));
+
+        assert_eq!(super::demand_priority_for(super::PriorityMode::Above, true, 0), 1);
+        assert_eq!(super::demand_priority_for(super::PriorityMode::Above, true, 1), 2);
+        assert_eq!(super::demand_priority_for(super::PriorityMode::Above, false, 1), 1);
+        assert_eq!(super::demand_priority_for(super::PriorityMode::DemandHighest, false, 0), 0);
+        assert_eq!(super::demand_priority_for(super::PriorityMode::DemandHighest, false, 2), 2);
+        assert_eq!(super::demand_priority_for(super::PriorityMode::Demand, true, 1), 1);
     }
 }

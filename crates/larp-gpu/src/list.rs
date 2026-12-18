@@ -1816,8 +1816,8 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some(copy), Some(host)) = (
+        crate::resource::host_copy(record.resource),
         crate::host::host(),
     ) else {
         return;
@@ -1830,24 +1830,29 @@ extern "system" fn clear_rtv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+    let texture = &copy.texture;
+    let describe = || {
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         format!(
-            "clear colour of {:#x} {}x{} f{} to {color:?}, {count} rectangles",
-            record.resource as usize, d.Width, d.Height, d.Format.0
+            "clear colour of {:#x} copy={} {}x{} f{} to {color:?}, {count} rectangles",
+            record.resource as usize, copy.title_copy_id, d.Width, d.Height, d.Format.0
         )
-    });
+    };
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
+    // Pin the exact allocation used for the view, through list retirement.
+    list.uses(record.resource, &copy, RENDER_TARGET);
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     list.note_gpu_work();
     list.bump_indirect_epoch();
+    #[cfg(feature = "diagnostics")]
+    list.note_op(describe);
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_program(describe);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
-        uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
 }
@@ -1869,8 +1874,8 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some(copy), Some(host)) = (
+        crate::resource::host_copy(record.resource),
         crate::host::host(),
     ) else {
         return;
@@ -1879,27 +1884,31 @@ extern "system" fn clear_dsv(
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
     });
-    #[cfg(feature = "diagnostics")]
-    crate::capture::op(std::ptr::from_ref(list) as usize, || {
+    let texture = &copy.texture;
+    let describe = || {
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
         format!(
-            "clear depth of {:#x} {}x{} f{} flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles",
-            record.resource as usize, d.Width, d.Height, d.Format.0
+            "clear depth of {:#x} copy={} {}x{} f{} flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles",
+            record.resource as usize, copy.title_copy_id, d.Width, d.Height, d.Format.0
         )
-    });
+    };
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || {
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
-    uses(list, record.resource, DEPTH_WRITE);
+    list.uses(record.resource, &copy, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     list.note_gpu_work();
     list.bump_indirect_epoch();
+    #[cfg(feature = "diagnostics")]
+    list.note_op(describe);
+    #[cfg(not(feature = "diagnostics"))]
+    list.note_program(describe);
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
@@ -2974,6 +2983,11 @@ mod thin;
 /// (`LARP_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {
     thin::on()
+}
+
+/// Whether a caller is currently blocked waiting for deferred command-list translation.
+pub fn thin_waiters() -> bool {
+    thin::has_waiters()
 }
 
 /// A frame the title presented (`LARP_DEFER_LISTS=auto` chooses who

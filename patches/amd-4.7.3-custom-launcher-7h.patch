@@ -1,0 +1,179 @@
+--- a/bin/launcher2.ps1
++++ b/bin/launcher2.ps1
+@@ -1337,10 +1337,22 @@
+             canLock = $false
+             defer_lists = 'on'
+             group = 'Benchmarking'
+-            name = 'GPU Profile | X 1080p TAAU | 60 cap'
+-            about = 'Select Apply, then run Route 1 from Benchmark. Records GPU timings and per-frame CSVs. Switch back to Reference for FPS.'
++            name = 'GPU Profile | Transfers | 60 cap'
++            about = 'Reference settings with GPU timings and transfer counters. Run Route 1 from Benchmark. Use Reference to measure FPS.'
+             console = 'x'
+             baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; LOG=info; CARD_TIMES=1; BENCH_PROFILE=heap'
++            hdr = 'on'
++            settings = $referenceSettings
++        },
++        [ordered]@{
++            id = 'timing_full'
++            canLock = $false
++            defer_lists = 'on'
++            group = 'Benchmarking'
++            name = 'GPU Profile | Full | 60 cap'
++            about = 'Reference with GPU timings, transfers, title barriers and constant copies. Adds CPU overhead. Use Reference to measure FPS.'
++            console = 'x'
++            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; LOG=info; CARD_TIMES=1; BENCH_PROFILE=1'
+             hdr = 'on'
+             settings = $referenceSettings
+         },
+@@ -1348,9 +1360,9 @@
+             id = 'x_pristine_1440'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Pristine Tier (Max Console Fidelity, No FG)'
+-            name = 'Series X : Pristine : 1440p'
+-            about = 'Recommended for your 4K screen: 2560x1440 FSR Quality (~960p internal, 0.2 sharp). Fixes jagged edges cleanly while keeping full Series X RT, lighting and ultra textures.'
++            group = 'Pristine (Image quality, no FG)'
++            name = 'Series X : Pristine : 1440p | Quality'
++            about = '1712x960 to 1440p. Higher render detail. RX 6750 XT Route 1 averaged 30 FPS unlocked and exceeded the Windows VRAM budget in busy scenes.'
+             console = 'x'
+             baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240'
+             hdr = 'on'
+@@ -1360,9 +1372,9 @@
+             id = 'x_pristine_1080'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Pristine Tier (Max Console Fidelity, No FG)'
+-            name = 'Series X : Pristine : 1080p'
+-            about = 'True 1:1 1920x1080 internal rendering via FSR Native AA (zero internal downscale, 0.2 sharp) with full Series X lighting, RT and ultra textures.'
++            group = 'Pristine (Image quality, no FG)'
++            name = 'Series X : Pristine : 1080p | Native AA'
++            about = '1920x1080 FSR Native AA (1x render scale). More internal pixels than 1440p Quality, with a smaller output image. Series X reflection settings.'
+             console = 'x'
+             baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240'
+             hdr = 'on'
+@@ -1372,7 +1384,7 @@
+             id = 'x_pristine_4k'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Pristine Tier (Max Console Fidelity, No FG)'
++            group = 'Pristine (Image quality, no FG)'
+             name = 'Series X : Pristine : 4K'
+             about = '3840x2160 output with FSR Quality (~1440p internal, 0.2 sharp) and full Series X settings. Heaviest GPU load, best for cruising or screenshots.'
+             console = 'x'
+@@ -1384,7 +1396,7 @@
+             id = 's_pristine_1440'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Pristine Tier (Max Console Fidelity, No FG)'
++            group = 'Pristine (Image quality, no FG)'
+             name = 'Series S : Pristine : 1440p'
+             about = '2560x1440 FSR Quality (~960p internal). Lighter Series S RT/volumetrics paired with High shadows/mirrors/tessellation/water, Medium reflections and Ultra textures.'
+             console = 's'
+@@ -1396,9 +1408,9 @@
+             id = 's_pristine_1080'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Pristine Tier (Max Console Fidelity, No FG)'
++            group = 'Pristine (Image quality, no FG)'
+             name = 'Series S : Pristine : 1080p'
+-            about = '1920x1080 FSR Quality (720p internal, highest native AA Series S supports cleanly) with High shadows/mirrors/tessellation/water, Medium reflections and Ultra textures.'
++            about = '1920x1080 FSR Quality (~720p internal) with High shadows/mirrors/tessellation/water, Medium reflections and Ultra textures.'
+             console = 's'
+             baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240'
+             hdr = 'on'
+@@ -1408,7 +1420,7 @@
+             id = 's_pristine_4k'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Pristine Tier (Max Console Fidelity, No FG)'
++            group = 'Pristine (Image quality, no FG)'
+             name = 'Series S : Pristine : 4K'
+             about = '3840x2160 FSR Quality (~1440p internal, 0.2 sharp) with lighter Series S RT/volumetrics and upgraded High shadows/mirrors/water plus Ultra textures.'
+             console = 's'
+@@ -1420,21 +1432,33 @@
+             id = 'x_refined_1440'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Refined Tier (High Fidelity + Heavy-Scene Headroom, No FG)'
+-            name = 'Series X : Refined : 1440p'
+-            about = '2560x1440 FSR Balanced (~832p internal, 0.2 sharp). Keeps 100% Series X RT, lighting, shadows and Ultra textures with extra GPU margin over Pristine.'
++            group = 'Refined (Performance, no FG)'
++            name = 'Series X : Refined : 1440p | Balanced'
++            about = 'Recommended for the RX 6750 XT. 1488x832 to 1440p, 16x AF and title reflections. Route 1 averaged 33 FPS unlocked. Try Lock 30 for even pacing.'
+             console = 'x'
+             baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240'
+             hdr = 'on'
+             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced' }))
+         },
+         [ordered]@{
++            id = 'x_refined_1440_medium'
++            canLock = $true
++            defer_lists = 'on'
++            group = 'Refined (Performance, no FG)'
++            name = 'Series X : Refined : 1440p | Medium reflections'
++            about = 'Balanced with Medium reflections instead of the Series X default. Same 16x AF, shadows, full texture detail and VSync. Compare wet roads and moving cars.'
++            console = 'x'
++            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240'
++            hdr = 'on'
++            settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced'; reflection_quality = 'medium' }))
++        },
++        [ordered]@{
+             id = 'x_refined_1080'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Refined Tier (High Fidelity + Heavy-Scene Headroom, No FG)'
+-            name = 'Series X : Refined : 1080p'
+-            about = '1920x1080 FSR Quality (720p internal, 0.2 sharp). Keeps 100% Series X RT, lighting, shadows and Ultra textures while holding steady frame times in heavy chases.'
++            group = 'Refined (Performance, no FG)'
++            name = 'Series X : Refined : 1080p | Quality'
++            about = '1920x1080 FSR Quality (720p internal, 0.2 sharp). Series X lighting and reflections. Lowest internal resolution in the Series X presets for demanding scenes.'
+             console = 'x'
+             baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; ANISOTROPY=16; CARD_BUDGET_MB=10240'
+             hdr = 'on'
+@@ -1444,7 +1468,7 @@
+             id = 's_refined_1440'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Refined Tier (High Fidelity + Heavy-Scene Headroom, No FG)'
++            group = 'Refined (Performance, no FG)'
+             name = 'Series S : Refined : 1440p'
+             about = '2560x1440 FSR Quality (~960p internal). Crisp 1440p output with Medium shadows/reflections, High mirrors/water/tessellation and full textures for demanding missions.'
+             console = 's'
+@@ -1456,7 +1480,7 @@
+             id = 's_refined_1080'
+             canLock = $true
+             defer_lists = 'on'
+-            group = 'Refined Tier (High Fidelity + Heavy-Scene Headroom, No FG)'
++            group = 'Refined (Performance, no FG)'
+             name = 'Series S : Refined : 1080p'
+             about = '1920x1080 FSR Quality (720p internal). Medium shadows/reflections, High mirrors/water/tessellation and full textures — highest stability margin in intense scenes.'
+             console = 's'
+@@ -1469,7 +1493,7 @@
+ function Get-PresetLock30($p) {
+     if (-not $p.canLock) { return $false }
+     if (-not $script:presetLock30.ContainsKey($p.id)) {
+-        $isUnlockedActive = ($values['launcher:advanced'] -eq $p.baseAdv) -and ($values['settings:frame_rate'] -eq '60')
++        $isUnlockedActive = Preset-Matches (Resolve-Preset $p $false)
+         $script:presetLock30[$p.id] = (-not $isUnlockedActive)
+     }
+     [bool]$script:presetLock30[$p.id]
+@@ -1485,7 +1509,9 @@
+     @{ defer_lists = $p.defer_lists; console = $p.console; hdr = $p.hdr; advanced = $adv; settings = $s }
+ }
+ function Preset-Active($p) {
+-    $r = Resolve-Preset $p (Get-PresetLock30 $p)
++    Preset-Matches (Resolve-Preset $p (Get-PresetLock30 $p))
++}
++function Preset-Matches($r) {
+     if ($values['launcher:defer_lists'] -ne $r.defer_lists) { return $false }
+     if ($values['state:console'] -ne $r.console) { return $false }
+     if ($values['launcher:hdr'] -ne $r.hdr) { return $false }
+@@ -1512,7 +1538,7 @@
+ }
+ function Show-Presets {
+     $c = $ui.Content
+-    $note = Text 'Frame generation is OFF in all Play presets. Use "Lock 30 FPS" per preset to enforce strict 30 FPS pacing (frame_rate=30, VSync and EVEN_PACING=1 so frames never rush past 30) or unlock to 60 FPS.' 13 $muted
++    $note = Text 'Play presets keep VSync on and frame generation off. Lock 30 FPS uses even pacing. Unlock sets a 60 FPS cap. Use Benchmarking > Reference for throughput.' 13 $muted
+     $note.Margin = '0,4,0,8'; [void]$c.Children.Add($note)
+     $grp = ''
+     foreach ($p in (Preset-List)) {

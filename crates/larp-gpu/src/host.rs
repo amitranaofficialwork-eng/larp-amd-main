@@ -27,6 +27,9 @@ mod cardwait;
 mod sweepfree;
 pub(crate) mod sendprep;
 mod constant_copy;
+mod recent_holds;
+use recent_holds::RecentHolds;
+pub(crate) mod mip_state;
 pub(crate) use constant_copy::enabled as scoped_constant_copies;
 
 /// Resource states without the console's own bits (compression hints from
@@ -2392,19 +2395,12 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 32;
-/// Places of a list's `used_lately` texture-use fast cache.
-const USED_LATELY: usize = 8;
-
-#[inline(always)]
-fn held_lately_slot(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
-}
+/// Texture-use cache. The hash takes exactly log2(USED_LATELY) high bits.
+const USED_LATELY: usize = 32;
 
 #[inline(always)]
 fn used_lately_slot(copy: usize) -> usize {
-    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 61) as usize
+    ((copy as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - USED_LATELY.ilog2())) as usize
 }
 
 /// Dirty-field bitmask on [`HostList`] so [`HostList::clear`], submission
@@ -2449,7 +2445,7 @@ pub(crate) struct HostList {
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
-    held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    held_lately: RecentHolds,
     /// Direct-mapped recent `(copy_ptr, wanted)` cache for [`HostList::uses`]
     /// so repeat draws hitting the same MRTs/depth/SRV textures skip locking
     /// `self.named` and hashing into `FastMap`.
@@ -3177,10 +3173,8 @@ fn record_twin_copy(
 /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
 /// build): the runtime keeps each list's commands by kind and how far the
 /// card came in it, and names what a faulting address lies in. A diagnostics
-/// build notes every command for it ([`HostList::note_op`]); a build
-/// without, the program of each of the title's draws and dispatches
-/// ([`HostList::note_program`]), so the report of either names the programs
-/// the card stood in.
+/// build notes every command for it ([`HostList::note_op`]). Other builds
+/// mark title draws, dispatches and render target/depth clears.
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     // Set, but not to `0` or `off`: `LARP_D3D12_DRED=0` turned it on (larpcity PR 1851 closed the same trap).
@@ -4313,7 +4307,7 @@ struct Deferred {
 /// [`HostList::deferred`] lock acquisition.
 pub(crate) struct DeferredRefreshBatch<'a> {
     deferred: &'a mut Deferred,
-    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    held_lately: &'a RecentHolds,
 }
 
 impl DeferredRefreshBatch<'_> {
@@ -4330,8 +4324,7 @@ impl DeferredRefreshBatch<'_> {
     #[inline]
     pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[held_lately_slot(copy)];
-        if lately.load(Ordering::Relaxed) == copy {
+        if self.held_lately.contains(copy) {
             #[cfg(feature = "diagnostics")]
             crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
             return;
@@ -4343,7 +4336,7 @@ impl DeferredRefreshBatch<'_> {
             }
             std::collections::hash_map::Entry::Occupied(_) => false,
         };
-        lately.store(copy, Ordering::Relaxed);
+        self.held_lately.remember(copy);
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
@@ -7835,6 +7828,7 @@ impl Host {
     /// orders a CPU write into it against that.
     fn small_send(&self, number: u64, coalesce: Option<&mut PreludeSends>) {
         let _zone = larp_tracy::zone!("small_send");
+        let mut clock = crate::ride::transfers().then(std::time::Instant::now);
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
             return;
@@ -7845,6 +7839,7 @@ impl Host {
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
         // so it never writes into unmapped or still-in-flight aliased tiles.
         crate::poolheap::send(self);
+        crate::ride::lap(&mut clock, crate::ride::Metric::SmallOwnedTakeUs);
         if !up.is_empty() {
             let copies: Vec<_> = up
                 .iter()
@@ -7859,6 +7854,7 @@ impl Host {
                 .collect();
             self.copies_behind_tiles();
             self.copy_send(number, &copies);
+            crate::ride::lap(&mut clock, crate::ride::Metric::SmallCopySendUs);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
             // and the upload buffers of their own (an arena's piece is kept
@@ -7869,8 +7865,11 @@ impl Host {
                 }
                 retire(send.copy);
             }
+        } else {
+            crate::ride::lap(&mut clock, crate::ride::Metric::SmallCopySendUs);
         }
         self.readback_up_send(number, owned, coalesce);
+        crate::ride::lap(&mut clock, crate::ride::Metric::SmallReadbackUs);
     }
 
     fn readback_up_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, coalesce: Option<&mut PreludeSends>) {
@@ -8319,12 +8318,17 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
+        let mut clock = crate::ride::transfers().then(std::time::Instant::now);
         let copies = crate::pieces::take();
+        // A settlement-only drain can still block on STATE. Include it in
+        // the parent metric alongside its lock, settle and reap counters.
+        crate::ride::lap(&mut clock, crate::ride::Metric::PiecesTakeUs);
         if copies.is_empty() {
             return;
         }
         crate::sparse::send(self);
         self.copies_behind_tiles();
+        crate::ride::lap(&mut clock, crate::ride::Metric::PiecesSparseUs);
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
         // Until this submission has finished (it is counted started), whose
@@ -8339,6 +8343,7 @@ impl Host {
                 retire(c.to);
             }
         }
+        crate::ride::lap(&mut clock, crate::ride::Metric::PiecesCopyUs);
     }
 
     /// Ahead of submission `number`'s lists: what waits in
@@ -8561,6 +8566,8 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, ahead, "layer: mip handles' copies");
+        // MipResolveUs remains inclusive of opening the list for 6C comparisons.
+        crate::ride::elapsed(mip_clock, crate::ride::Metric::MipOpenUs);
         #[derive(Clone, Copy)]
         enum ResolvedOp {
             Upload { op_idx: usize, into: usize },
@@ -8620,7 +8627,7 @@ impl Host {
             }
         }
         let handles = MIPS_SCRATCH.with(|cell| -> Vec<u64> {
-            let mut gpu_holds = Vec::new();
+            let mut gpu_holds = crate::detile_gpu::Holds::default();
             let mut scratch_ref = cell.borrow_mut();
             // ScratchGuard clears the reusable storage on every exit.
             let guard = ScratchGuard(&mut *scratch_ref);
@@ -8636,6 +8643,7 @@ impl Host {
                 wave_touched,
             } = guard.0;
             resolved.reserve(ops.len());
+            let mut gpu_uploads = 0usize;
             for (op_idx, op) in ops.iter().enumerate() {
                 match op {
                     Op::Upload { into, buffer, .. } => {
@@ -8650,8 +8658,9 @@ impl Host {
                         if seen_bufs.insert(prepared.raw.as_raw() as usize) {
                             buffers.push(prepared.raw.clone());
                         }
-                        gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
                         if let Some(i) = find(seen, seen_idx, into) {
+                            gpu_holds.keep(prepared);
+                            gpu_uploads += 1;
                             resolved.push(ResolvedOp::GpuUpload { op_idx, into: i });
                         }
                     }
@@ -8676,27 +8685,79 @@ impl Host {
             let sent = unsafe {
                 (|| -> windows::core::Result<()> {
                     wave_state.resize(seen.len(), None);
-                    let flush_wave = |seen: &mut [Seen],
+                    let mut detile = crate::detile_gpu::Recorder::new(&list);
+                    let profile_on = mip_clock.is_some();
+                    let mut detile_ns = 0u64;
+                    let mut copy_ns = 0u64;
+                    let mut barrier_ns = 0u64;
+                    let mut upload_ops = 0u64;
+                    let mut gpu_upload_ops = 0u64;
+                    let mut copy_ops = 0u64;
+                    let mut copy_regions = 0u64;
+                    let mut upload_bytes = 0u64;
+                    let mut gpu_upload_bytes = 0u64;
+                    let mut copy_bytes = 0u64;
+                    // Hoist only independent scratch writes. Texture copies,
+                    // including reads from previous uploads, stay in wave order.
+                    let batched = gpu_uploads > gpu_holds.arena_count() && crate::detile_gpu::batch_enabled();
+                    if batched {
+                        let t0 = profile_on.then(std::time::Instant::now);
+                        gpu_holds.transition(&list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        if let Some(t) = t0 { barrier_ns += t.elapsed().as_nanos() as u64; }
+                        let t0 = profile_on.then(std::time::Instant::now);
+                        for op in resolved.iter() {
+                            if let ResolvedOp::GpuUpload { op_idx, .. } = *op {
+                                let Op::GpuUpload { prepared, .. } = &ops[op_idx] else { unreachable!() };
+                                detile.dispatch_batched(prepared);
+                            }
+                        }
+                        if let Some(t) = t0 { detile_ns += t.elapsed().as_nanos() as u64; }
+                        let t0 = profile_on.then(std::time::Instant::now);
+                        gpu_holds.transition(&list, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        if let Some(t) = t0 { barrier_ns += t.elapsed().as_nanos() as u64; }
+                    }
+                    let mut reused_sources = 0u64;
+                    let mut transitions = 0u64;
+                    let mut flush_wave = |seen: &mut [Seen],
                                       wave_state: &mut [Option<D3D12_RESOURCE_STATES>],
                                       wave_touched: &mut Vec<usize>,
                                       wave_ops: &[ResolvedOp],
-                                      barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
+                                      barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+                                      detile_ns: &mut u64,
+                                      copy_ns: &mut u64,
+                                      barrier_ns: &mut u64| {
                         if wave_ops.is_empty() {
                             return;
                         }
                         for idx in wave_touched.drain(..) {
                             if let Some(want) = wave_state[idx].take() {
-                                move_to(seen, idx, want, barriers);
+                                let target = if want == D3D12_RESOURCE_STATE_COPY_SOURCE {
+                                    let target = mip_state::source(seen[idx].hosted.rest());
+                                    reused_sources += u64::from(target != want && seen[idx].state == target);
+                                    target
+                                } else {
+                                    want
+                                };
+                                move_to(seen, idx, target, barriers);
                             }
                         }
                         if !barriers.is_empty() {
+                            transitions += barriers.len() as u64;
+                            let t0 = profile_on.then(std::time::Instant::now);
                             list.ResourceBarrier(barriers);
+                            if let Some(t) = t0 { *barrier_ns += t.elapsed().as_nanos() as u64; }
                             barriers.clear();
                         }
                         for &rop in wave_ops {
                             match rop {
                                 ResolvedOp::Upload { op_idx, into } => {
-                                    if let Op::Upload { buffer, copies, .. } = &ops[op_idx] {
+                                    if let Op::Upload { buffer, copies, bytes, .. } = &ops[op_idx] {
+                                        if profile_on {
+                                            upload_ops += 1;
+                                            copy_regions += copies.len() as u64;
+                                            upload_bytes += *bytes;
+                                        }
+                                        let t0 = profile_on.then(std::time::Instant::now);
                                         for &(subresource, footprint) in copies {
                                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                                 pResource: std::mem::transmute_copy(&seen[into].texture),
@@ -8710,13 +8771,24 @@ impl Host {
                                             };
                                             list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                         }
+                                        if let Some(t) = t0 { *copy_ns += t.elapsed().as_nanos() as u64; }
                                     }
                                 }
                                 ResolvedOp::GpuUpload { op_idx, into } => {
                                     if let Op::GpuUpload { prepared, subresource, .. } = &ops[op_idx] {
-                                        // SAFETY: the list is open and buffers/gpu_holds retain
-                                        // prepared resources through submission.
-                                        crate::detile_gpu::record(&list, prepared);
+                                        if profile_on {
+                                            gpu_upload_ops += 1;
+                                            copy_regions += 1;
+                                            gpu_upload_bytes += prepared.output_bytes;
+                                        }
+                                        // SAFETY: this is the only compute pass on this open
+                                        // list. Buffers and arena holds live until completion.
+                                        if !batched {
+                                            let t0 = profile_on.then(std::time::Instant::now);
+                                            detile.record(prepared);
+                                            if let Some(t) = t0 { *detile_ns += t.elapsed().as_nanos() as u64; }
+                                        }
+                                        let t0 = profile_on.then(std::time::Instant::now);
                                         let to = D3D12_TEXTURE_COPY_LOCATION {
                                             pResource: std::mem::transmute_copy(&seen[into].texture),
                                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -8728,17 +8800,26 @@ impl Host {
                                             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: prepared.footprint },
                                         };
                                         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-                                        // The arena can hold another mip in this list or a
-                                        // later submission; each segment starts in common.
-                                        list.ResourceBarrier(&[transition(
-                                            &prepared.output,
-                                            D3D12_RESOURCE_STATE_COPY_SOURCE,
-                                            D3D12_RESOURCE_STATE_COMMON,
-                                        )]);
+                                        if let Some(t) = t0 { *copy_ns += t.elapsed().as_nanos() as u64; }
+                                        if !batched {
+                                            let t0 = profile_on.then(std::time::Instant::now);
+                                            list.ResourceBarrier(&[transition(
+                                                &prepared.output,
+                                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                                D3D12_RESOURCE_STATE_COMMON,
+                                            )]);
+                                            if let Some(t) = t0 { *barrier_ns += t.elapsed().as_nanos() as u64; }
+                                        }
                                     }
                                 }
                                 ResolvedOp::Copy { op_idx, from: f, into: i } => {
-                                    if let Op::Copy { subresources, .. } = &ops[op_idx] {
+                                    if let Op::Copy { subresources, bytes, .. } = &ops[op_idx] {
+                                        if profile_on {
+                                            copy_ops += 1;
+                                            copy_regions += subresources.len() as u64;
+                                            copy_bytes += *bytes;
+                                        }
+                                        let t0 = profile_on.then(std::time::Instant::now);
                                         for &(source, destination) in subresources {
                                             let to = D3D12_TEXTURE_COPY_LOCATION {
                                                 pResource: std::mem::transmute_copy(&seen[i].texture),
@@ -8752,6 +8833,7 @@ impl Host {
                                             };
                                             list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                                         }
+                                        if let Some(t) = t0 { *copy_ns += t.elapsed().as_nanos() as u64; }
                                     }
                                 }
                             }
@@ -8764,7 +8846,7 @@ impl Host {
                         match rop {
                             ResolvedOp::Upload { into, .. } | ResolvedOp::GpuUpload { into, .. } => {
                                 if wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST) {
-                                    flush_wave(seen, wave_state, wave_touched, &resolved[first..index], barriers);
+                                    flush_wave(seen, wave_state, wave_touched, &resolved[first..index], barriers, &mut detile_ns, &mut copy_ns, &mut barrier_ns);
                                     first = index;
                                 }
                                 if wave_state[into].is_none() {
@@ -8777,7 +8859,7 @@ impl Host {
                                     || wave_state[from].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_SOURCE)
                                     || wave_state[into].is_some_and(|s| s != D3D12_RESOURCE_STATE_COPY_DEST);
                                 if conflict {
-                                    flush_wave(seen, wave_state, wave_touched, &resolved[first..index], barriers);
+                                    flush_wave(seen, wave_state, wave_touched, &resolved[first..index], barriers, &mut detile_ns, &mut copy_ns, &mut barrier_ns);
                                     first = index;
                                 }
                                 if from != into {
@@ -8793,15 +8875,47 @@ impl Host {
                             }
                         }
                     }
-                    flush_wave(seen, wave_state, wave_touched, &resolved[first..], barriers);
+                    flush_wave(seen, wave_state, wave_touched, &resolved[first..], barriers, &mut detile_ns, &mut copy_ns, &mut barrier_ns);
+                    if batched {
+                        let t0 = profile_on.then(std::time::Instant::now);
+                        gpu_holds.transition(&list, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                        if let Some(t) = t0 { barrier_ns += t.elapsed().as_nanos() as u64; }
+                    }
+                    debug_assert_eq!(detile.dispatches(), gpu_uploads as u64);
                     for i in 0..seen.len() {
                         let rest = seen[i].hosted.rest();
                         move_to(seen, i, rest, barriers);
                     }
                     if !barriers.is_empty() {
+                        transitions += barriers.len() as u64;
+                        let t0 = profile_on.then(std::time::Instant::now);
                         list.ResourceBarrier(barriers);
+                        if let Some(t) = t0 { barrier_ns += t.elapsed().as_nanos() as u64; }
                     }
+                    if profile_on {
+                        use crate::ride::{add, Metric::*};
+                        add(MipReadReuse, reused_sources);
+                        add(MipTransitions, transitions);
+                        add(MipTextures, seen.len() as u64);
+                        add(MipDetiles, detile.dispatches());
+                        let scratch_cycles = if batched { gpu_holds.arena_count() } else { gpu_uploads };
+                        add(MipScratchTransitions, 3 * scratch_cycles as u64);
+                        add(MipDetileRecordUs, detile_ns / 1000);
+                        add(MipCopyRecordUs, copy_ns / 1000);
+                        add(MipBarrierRecordUs, barrier_ns / 1000);
+                        add(MipUploadOps, upload_ops);
+                        add(MipGpuUploadOps, gpu_upload_ops);
+                        add(MipCopyOps, copy_ops);
+                        add(MipCopyRegions, copy_regions);
+                        add(MipUploadBytes, upload_bytes);
+                        add(MipGpuUploadBytes, gpu_upload_bytes);
+                        add(MipCopyBytes, copy_bytes);
+                        add(MipUniqueUploads, buffers.len() as u64);
+                    }
+                    // MipRecordUs also includes closing and queuing the list.
+                    crate::ride::elapsed(mip_clock, crate::ride::Metric::MipEncodeUs);
                     crate::cardzones::layer_close(&list);
+                    let submit_t0 = profile_on.then(std::time::Instant::now);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
                         list.Close()?;
                         if let Some(batch) = coalesce.as_deref_mut() {
@@ -8811,6 +8925,9 @@ impl Host {
                         }
                         Ok(())
                     })?;
+                    if let Some(t0) = submit_t0 {
+                        crate::ride::add(crate::ride::Metric::MipSubmitUs, t0.elapsed().as_micros() as u64);
+                    }
                     Ok(())
                 })()
             };
@@ -8844,18 +8961,7 @@ impl Host {
             for buffer in buffers.drain(..) {
                 retire(buffer);
             }
-            // The GPU detiles' scratch outputs, each arena once.
-            let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
-                gpu_holds.drain(..),
-                |(buffer, _)| buffer.as_raw() as usize,
-                |(buffer, _)| {
-                    // SAFETY: live D3D12 buffer resource.
-                    usize::try_from(unsafe { buffer.GetDesc() }.Width).unwrap_or(usize::MAX)
-                },
-            );
-            for hold in gpu_holds {
-                retire(hold);
-            }
+            gpu_holds.retire();
             handles
         });
         drop(ops);
@@ -11085,6 +11191,21 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // Keep the normal heap-first order unless the pieces-first experiment
+        // was explicitly selected. An early pieces drain may flush tile updates.
+        // Do this once per title submission and keep the late drain below.
+        static PIECES_FIRST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let pieces_first = !own && *PIECES_FIRST.get_or_init(|| {
+            std::env::var_os("LARP_PIECES_FIRST").is_some_and(|v| v == "1")
+        });
+        let send_early_pieces = || {
+            let mut clock = crate::ride::transfers().then(std::time::Instant::now);
+            self.pieces_send(this_submission);
+            crate::ride::lap(&mut clock, crate::ride::Metric::SmallPiecesUs);
+        };
+        if pieces_first {
+            send_early_pieces();
+        }
         // Drain the heap while the CPU is still preparing. The late drain
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
@@ -11098,7 +11219,9 @@ impl Host {
             // Drain any already-queued piece and owned buffer uploads early and
             // signal the copy queue immediately so copy DMA overlaps submission prep
             // (OceanDrive 58d4718b8b).
-            self.pieces_send(this_submission);
+            if !pieces_first {
+                send_early_pieces();
+            }
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission, prelude_sends.as_mut());
             }
@@ -11405,7 +11528,9 @@ impl Host {
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
         // in place decided before it land before the GPU sees it.
+        let mut cut_clock = crate::ride::transfers().then(std::time::Instant::now);
         crate::heapfeed::cut(this_submission);
+        crate::ride::lap(&mut cut_clock, crate::ride::Metric::HeapCutUs);
         // P0: `EXECUTED` must reach this cut on every path past it; fired
         // after the execute below, with the drop as backstop.
         let mut cut_executed = CutExecuted::executed(this_submission);
@@ -11660,13 +11785,13 @@ impl Host {
                             cardwait::wait(self.event, "a synchronous submission", on_slow);
                         } else {
                             #[cfg(feature = "diagnostics")]
-                            if WaitForSingleObject(self.event, 5000) == windows::Win32::Foundation::WAIT_TIMEOUT {
+                            if !cardwait::wait_event(self.event, 5000, "a synchronous submission") {
                                 on_slow();
                                 wait_long(self.event, "a host submission");
                                 tracing::warn!(ms = started.elapsed().as_millis(), submission = this_submission, "host submission: finished after all");
                             }
                             #[cfg(not(feature = "diagnostics"))]
-                            WaitForSingleObject(self.event, INFINITE);
+                            cardwait::wait_event(self.event, INFINITE, "a synchronous submission");
                         }
                         stood(started);
                         working(true);
@@ -11714,7 +11839,6 @@ impl Host {
         }
         cut_executed.fire();
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::Release);
         let gpu = prepared.elapsed();
         let prep_us = (prepared - started).as_micros() as u64;
         let gpu_us = gpu.as_micros() as u64;
@@ -11754,6 +11878,9 @@ impl Host {
                 last_notes(runs)
             ));
         }
+        // Removal can wake fence waiters too. As in relay_land, check the
+        // device before letting other threads reclaim this submission's holds.
+        FINISHED.store(this_submission, Ordering::Release);
         submitting(3, runs.len());
         crate::vmcalls::set(crate::vmcalls::Phase::Back);
         // What shaders wrote goes back before the bottom-of-pipe writes,
@@ -12347,9 +12474,7 @@ impl HostList {
             let had_held = !deferred.copies_held.is_empty();
             deferred.clear();
             if had_held {
-                for held in &self.held_lately {
-                    held.store(0, Ordering::Relaxed);
-                }
+                self.held_lately.clear();
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -12957,12 +13082,9 @@ impl HostList {
         }
     }
 
-    /// In a build without diagnostics, with device-removed data on: notes
-    /// the program the title's draw or dispatch about to be recorded runs
-    /// (`what`: its kind and the pipeline's name), as [`HostList::note_op`]
-    /// notes the whole command in a diagnostics build. Called where that
-    /// is, so the report reads the two alike; with nothing else noted, a
-    /// command of the layer's own has no marker before it.
+    /// With device-removed data enabled, record the program a draw or dispatch
+    /// runs or the texture a clear uses. Diagnostics builds use [`HostList::note_op`]
+    /// at the same call sites.
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
         if dred_on() {
@@ -13777,8 +13899,7 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[held_lately_slot(copy)];
-        let first = if lately.load(Ordering::Relaxed) == copy {
+        let first = if self.held_lately.contains(copy) {
             false
         } else {
             let mut deferred = self.deferred();
@@ -13789,7 +13910,7 @@ impl HostList {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => false,
             };
-            lately.store(copy, Ordering::Relaxed);
+            self.held_lately.remember(copy);
             first
         };
         #[cfg(feature = "diagnostics")]
@@ -14677,8 +14798,7 @@ fn unfinished_flights() {
 #[cfg(feature = "diagnostics")]
 fn wait_long(event: HANDLE, what: &str) {
     loop {
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if cardwait::wait_event(event, 1000, what) {
             return;
         }
         // SAFETY: a plain query.
@@ -14708,8 +14828,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
     #[cfg(feature = "diagnostics")]
     {
         let started = std::time::Instant::now();
-        // SAFETY: an event of ours.
-        if unsafe { WaitForSingleObject(event, 10_000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+        if cardwait::wait_event(event, 10_000, what) {
             return;
         }
         tracing::warn!(what, "card wait: not ended after 10 s");
@@ -14724,8 +14843,7 @@ fn wait_card(event: HANDLE, what: &'static str) {
         let started = std::time::Instant::now();
         let mut said = false;
         loop {
-            // SAFETY: an event of ours.
-            if unsafe { WaitForSingleObject(event, 1000) } != windows::Win32::Foundation::WAIT_TIMEOUT {
+            if cardwait::wait_event(event, 1000, what) {
                 if said {
                     tracing::warn!(what, ms = started.elapsed().as_millis() as u64, "card wait: ended after all");
                 }
@@ -15107,28 +15225,36 @@ pub(crate) fn vsync_requested() -> bool {
     })
 }
 
+fn sync_params(sync: bool, unsupported: bool, flags: DXGI_PRESENT) -> (u32, DXGI_PRESENT) {
+    if sync { (u32::from(!unsupported), DXGI_PRESENT(0)) } else { (0, flags) }
+}
+
+#[test]
+fn synchronized_presents_never_allow_tearing() {
+    let flag = DXGI_PRESENT_ALLOW_TEARING;
+    assert_eq!(sync_params(true, false, flag), (1, DXGI_PRESENT(0)));
+    assert_eq!(sync_params(true, true, flag), (0, DXGI_PRESENT(0)));
+    assert_eq!(sync_params(false, false, flag), (0, flag));
+    assert_eq!(sync_params(false, false, DXGI_PRESENT(0)), (0, DXGI_PRESENT(0)));
+}
+
 /// Resolved `(sync_interval, flags)` for `IDXGISwapChain::Present`.
 /// When `LARP_VSYNC=1`, uses `Present(1, 0)` on plain/FSR/XeSS paths and on
 /// Streamline DLSS-G when `is_vsync_support_available` is supported (falling
 /// back to `Present(0, 0)` if Streamline explicitly reports VSync unsupported).
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
-    if vsync_requested() {
-        if crate::streamline::active()
-            && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss)
-            && crate::streamline::dlssg_vsync_supported() == Some(false)
-        {
-            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if !SAID.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
-                    "VSync: Streamline reports DLSS-G VSync unavailable on this driver/display \
-                     (is_vsync_support_available=false); falling back to sync_interval=0 without tearing"
-                );
-            }
-            return (0, DXGI_PRESENT(0));
+    let sync = vsync_requested();
+    let unsupported = sync
+        && crate::streamline::active()
+        && crate::dlssfg::running() == Some(crate::dlssfg::Generator::Dlss)
+        && crate::streamline::dlssg_vsync_supported() == Some(false);
+    if unsupported {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !SAID.swap(true, Ordering::Relaxed) {
+            tracing::warn!("Streamline reports DLSS-G VSync unavailable, using interval zero without the tearing flag");
         }
-        return (1, DXGI_PRESENT(0));
     }
-    (0, present_flags())
+    sync_params(sync, unsupported, present_flags())
 }
 
 struct Presenter {
@@ -15954,7 +16080,8 @@ impl Host {
                 crate::xefg::before_present();
                 #[cfg(windows)]
                 crate::antilag::before_present(&p.swap_chain);
-                presented(p.swap_chain.Present(0, present_flags()));
+                let (interval, flags) = present_params();
+                presented(p.swap_chain.Present(interval, flags));
                 crate::xefg::after_present();
                 crate::hitch::since(crate::hitch::What::Present, called);
                 if flown != 0 {
@@ -16007,7 +16134,7 @@ impl Host {
                     std::mem::size_of::<windows::core::BOOL>() as u32,
                 )
             });
-            let no_tearing = std::env::var("LARP_NO_TEARING")
+            let no_tearing = vsync_requested() || std::env::var("LARP_NO_TEARING")
                 .ok()
                 .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
             // Also disable ALLOW_TEARING automatically if swap chain exceeds monitor resolution
@@ -16116,6 +16243,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                vsync_requested = vsync_requested(),
                 buffers = buffers(),
                 "swap chain: presenting to a window"
             );
@@ -17048,6 +17176,27 @@ mod in_flight_tests {
     use super::*;
 
     #[test]
+    fn stopped_clear_reports_target_generation_without_blame_on_the_next_mesh() {
+        let history = [
+            D3D12_AUTO_BREADCRUMB_OP_BARRIER,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_CLEARRENDERTARGETVIEW,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_CLEARDEPTHSTENCILVIEW,
+            D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+            D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH,
+        ];
+        let markers = [
+            (1, "clear colour of 0x100 copy=41".to_owned()),
+            (3, "clear depth of 0x200 copy=42".to_owned()),
+            (5, "mesh [mesh 1234567890abcdef, pixel 0f4693d56bb63abc]".to_owned()),
+        ];
+        let (report, pixels) = in_flight_report(&history, &markers, 4);
+        assert!(report.contains("command 4 (op 14): clear depth of 0x200 copy=42"));
+        assert!(pixels.is_empty());
+    }
+
+    #[test]
     fn enhanced_barrier_bounds_draw_window_and_records_only_stopped_pixel() {
         let history = [
             D3D12_AUTO_BREADCRUMB_OP_SETMARKER,       // 0
@@ -17926,6 +18075,14 @@ mod target_views_and_card_before_tests {
     use super::{
         RTV_CACHE_SLOTS, RTV_PIN_WINDOW, ViewSlotCache, dsv_desc_key, rtv_desc_key, shadow_sets_disjoint,
     };
+
+    #[test]
+    fn later_fences_do_not_release_an_earlier_target_or_its_writes() {
+        let flights = [Some((0, 61983)), Some((0, 61984)), None, Some((1, 42)), None];
+        assert_eq!(super::landable(&flights, [61983, 42]), 1);
+        assert_eq!(super::landable(&flights, [61984, 41]), 3);
+        assert_eq!(super::landable(&flights, [61984, 42]), flights.len());
+    }
 
     #[test]
     fn view_slot_cache_hits_and_reuses_slots() {

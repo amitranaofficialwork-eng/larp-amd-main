@@ -273,32 +273,41 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
         return;
     }
     FRAME[PUSHED].fetch_add(ready.len() as u64, Relaxed);
-    #[cfg(feature = "diagnostics")]
-    if let Some(w) = WAITING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        for &slot in &ready {
-            w.remove(&slot);
-        }
-    }
     // SAFETY: `desc_view_pool_free(slot)` as it was, for a slot the title
     // freed and nothing has taken since; a compare-and-exchange loop on the
     // pool's list, on any thread.
     let push: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(push) };
     for slot in ready {
-        // Before the push: once the pool has the slot, a view written there
-        // on another thread is made at once and must find no hold.
-        crate::texevents::slot_returning(slot);
-        crate::descriptor::view_slot_returning(slot);
-        // The hold ends with the push (pull request 209): from here the pool may hand the slot out.
-        if WAITING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .is_some_and(|w| w.remove(&slot))
-        {
-            WAITING_COUNT.fetch_sub(1, Release);
-        }
-        push(slot);
+        release_ready_slot(
+            slot,
+            |s| {
+                // Before the push: once the pool has the slot, a view written there
+                // on another thread is made at once and must find no hold.
+                crate::texevents::slot_returning(s);
+                crate::descriptor::view_slot_returning(s);
+            },
+            |s| {
+                push(s);
+            },
+        );
     }
+}
+
+fn release_ready_slot(slot: u64, mut on_clear: impl FnMut(u64), mut push_slot: impl FnMut(u64)) {
+    // End the hold in WAITING before clearing so `HostHeap::make_from` sees
+    // `waits(slot) == false` and actually nulls the descriptor & retires any
+    // pinned texture, while the title pool still cannot reuse `slot` until
+    // `push_slot` runs last.
+    if WAITING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .is_some_and(|w| w.remove(&slot))
+    {
+        WAITING_COUNT.fetch_sub(1, Release);
+    }
+    on_clear(slot);
+    push_slot(slot);
 }
 
 /// Diagnostics: the host slot of the title slot at `handle` was made null;
@@ -563,5 +572,26 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn release_ready_slot_drops_wait_before_clear_and_before_pool_push() {
+        let slot = 0xDEAD_BEEF_1234_u64;
+        {
+            let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+            let set = waiting.get_or_insert_with(Default::default);
+            if set.insert(slot) {
+                WAITING_COUNT.fetch_add(1, Release);
+            }
+        }
+        assert!(waits(slot));
+        let events = std::cell::RefCell::new(Vec::new());
+        super::release_ready_slot(
+            slot,
+            |s| events.borrow_mut().push(("clear", s, waits(s))),
+            |s| events.borrow_mut().push(("push", s, waits(s))),
+        );
+        assert_eq!(*events.borrow(), [("clear", slot, false), ("push", slot, false)]);
+        assert!(!waits(slot));
     }
 }

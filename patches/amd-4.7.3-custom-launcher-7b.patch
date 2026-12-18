@@ -1,0 +1,86 @@
+--- a/bin/launch2.ps1
++++ b/bin/launch2.ps1
+@@ -177,4 +177,7 @@
+ $env:LARP_CACHE_DIR = $(if ($mine['cache_dir'] -ne 'default') { $mine['cache_dir'] } else { Join-Path $here 'cache' })
+ $env:LARP_DATA_DIR = Join-Path $here 'data'
++foreach ($candidate in @((Join-Path $here 'controls.ini'), (Join-Path $here 'data\7952987A\controls.ini'), (Join-Path $bin 'controls.ini'))) {
++    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $env:LARP_CONTROLS_INI = $candidate; break }
++}
+ if ($opt['frame_rate'] -ne 'default') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
+ $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
+--- a/bin/launcher2.ps1
++++ b/bin/launcher2.ps1
+@@ -60,4 +60,10 @@
+ $gameDirFile = Join-Path $Root 'game-dir.txt'
+ $controlsFile = Join-Path $Root 'controls.ini'
++# Use an existing controls file in the same order as the game.
++if (-not (Test-Path -LiteralPath $controlsFile -PathType Leaf)) {
++    foreach ($candidate in @((Join-Path $Root 'data\7952987A\controls.ini'), (Join-Path $PSScriptRoot 'controls.ini'))) {
++        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $controlsFile = $candidate; break }
++    }
++}
+ $benchDir = Join-Path $Root 'data\benchmark'
+ # the routes given with the package, beside larp.exe; one of the data folder with the same number is played in its place
+@@ -417,5 +423,10 @@
+         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+         $rel = Invoke-RestMethod -Uri $UpdateFrom -Headers @{ 'User-Agent' = 'larp-amd-launcher' } -TimeoutSec 20
+-    } catch { return "The releases could not be asked for: $($_.Exception.Message)" }
++    } catch {
++        if ($_.Exception.Message -match '\b403\b') {
++            return 'GitHub declined the release check (HTTP 403). It may be rate-limited. Try again later or check the releases page.'
++        }
++        return "The releases could not be asked for: $($_.Exception.Message)"
++    }
+     $new = ([string]$rel.tag_name) -replace '^amd-', ''
+     $asset = @($rel.assets | Where-Object { $_.name -match '\.zip$' }) | Select-Object -First 1
+@@ -1297,9 +1308,9 @@
+         [ordered]@{
+             id = 'x1080'
+-            group = 'Play Presets (>= 30 FPS Min on RX 6750 XT)'
++            group = 'Play Presets (30 FPS target, VSync on)'
+             name = 'Series X · 1080p · Console Parity (30 FPS)'
+-            about = 'Exact Series X lighting, RT & shadows at 1080p using FSR 3.1 Quality (720p->1080p), locked 30 FPS. 0-sec start.'
++            about = 'Series X base lighting, RT & shadows at 1080p using FSR 3.1 Quality (720p->1080p), 30 FPS cap.'
+             console = 'x'
+-            advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1'
++            advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
+             hdr = 'on'
+             settings = [ordered]@{
+@@ -1313,9 +1324,9 @@
+         [ordered]@{
+             id = 's1080'
+-            group = 'Play Presets (>= 30 FPS Min on RX 6750 XT)'
++            group = 'Play Presets (30 FPS target, VSync on)'
+             name = 'Series S · 1080p · High Shadows & Reflections (30 FPS)'
+             about = 'Lighter Series S base with High shadows/mirrors/tessellation, Medium reflections, Ultra textures & FSR Quality.'
+             console = 's'
+-            advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1'
++            advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
+             hdr = 'on'
+             settings = [ordered]@{
+@@ -1333,9 +1344,9 @@
+         [ordered]@{
+             id = 's1440'
+-            group = 'Play Presets (>= 30 FPS Min on RX 6750 XT)'
++            group = 'Play Presets (30 FPS target, VSync on)'
+             name = 'Series S · 1440p · High Res (30 FPS)'
+             about = 'Series S rendered via FSR 3.1 Quality (960p->1440p) for sharper image at 30 FPS (updates DISPLAY_SIZE=2560x1440).'
+             console = 's'
+-            advanced = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1'
++            advanced = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
+             hdr = 'on'
+             settings = [ordered]@{
+@@ -1368,5 +1379,5 @@
+ function Show-Presets {
+     $c = $ui.Content
+-    $note = Text 'One-click switch between your saved benchmark baseline and 30 FPS minimum play presets (auto-updates settings.ini, console profile x/s, and DISPLAY_SIZE).' 13 $muted
++    $note = Text 'One-click switch between your saved benchmark baseline and 30 FPS target play presets with VSync and a 10 GiB soft budget (auto-updates settings.ini, console profile x/s, and DISPLAY_SIZE).' 13 $muted
+     $note.Margin = '0,4,0,8'; [void]$c.Children.Add($note)
+     $grp = ''
+--- a/presets/launcher.series-s-1440p.ini
++++ b/presets/launcher.series-s-1440p.ini
+@@ -1,3 +1,3 @@
+ s
+ hdr = on
+-advanced = NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1
++advanced = NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240

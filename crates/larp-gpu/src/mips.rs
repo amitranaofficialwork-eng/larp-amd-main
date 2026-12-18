@@ -230,7 +230,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -373,6 +373,41 @@ struct Change {
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
+    /// When this change was opened, for visible-mip completion latency telemetry.
+    opened_at: std::time::Instant,
+}
+
+static MIP_UPGRADE_OPENED: AtomicU64 = AtomicU64::new(0);
+static MIP_DROP_OPENED: AtomicU64 = AtomicU64::new(0);
+static MIP_COMPLETE_COUNT: AtomicU64 = AtomicU64::new(0);
+static MIP_COMPLETE_US: AtomicU64 = AtomicU64::new(0);
+static MIP_COMPLETE_MAX_US: AtomicU64 = AtomicU64::new(0);
+static MIP_ABORTED_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct CompletionSnapshot {
+    pub(crate) upgrade_opened: u64,
+    pub(crate) drop_opened: u64,
+    pub(crate) complete_count: u64,
+    pub(crate) complete_us: u64,
+    pub(crate) complete_max_us: u64,
+    pub(crate) aborted_changes: u64,
+}
+
+pub(crate) fn completion_snapshot(reset_max: bool) -> CompletionSnapshot {
+    let complete_max_us = if reset_max {
+        MIP_COMPLETE_MAX_US.swap(0, Relaxed)
+    } else {
+        MIP_COMPLETE_MAX_US.load(Relaxed)
+    };
+    CompletionSnapshot {
+        upgrade_opened: MIP_UPGRADE_OPENED.load(Relaxed),
+        drop_opened: MIP_DROP_OPENED.load(Relaxed),
+        complete_count: MIP_COMPLETE_COUNT.load(Relaxed),
+        complete_us: MIP_COMPLETE_US.load(Relaxed),
+        complete_max_us,
+        aborted_changes: MIP_ABORTED_CHANGES.load(Relaxed),
+    }
 }
 
 /// A handle's record.
@@ -534,6 +569,9 @@ impl Memory {
                 }
                 None => {
                     POOL_MISSES.fetch_add(1, Relaxed);
+                    if crate::ride::transfers() {
+                        crate::ride::add(crate::ride::Metric::MipReadPoolMisses, 1);
+                    }
                     let layout = std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
                     // SAFETY: a layout of non-zero size.
                     let at = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -650,12 +688,12 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, bytes: u64 },
     /// Raw tiled bytes detiled by compute into a copy-ready footprint.
     GpuUpload { into: Arc<Hosted>, subresource: u32, prepared: crate::detile_gpu::Prepared },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
-    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
+    Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)>, bytes: u64 },
     /// `hosted` is the handle's texture from now on: the copies before
     /// this go ahead of the submission whose drain has it, and the slots
     /// showing the handle are made again after them.
@@ -742,6 +780,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found,
         found_hashes,
         hashes: Hashes::new(),
+        opened_at: std::time::Instant::now(),
     });
 }
 
@@ -814,6 +853,11 @@ fn mip_record(m: &mut Mips, handle: u64) -> Result<&mut Record, usize> {
 fn free(m: &mut Mips, handle: u64) {
     let Some((index, _)) = parts(handle) else { return };
     let Some(slot) = m.slots.get_mut(index as usize) else { return };
+    if let Some(r) = slot.record.as_ref()
+        && !r.changes.is_empty()
+    {
+        MIP_ABORTED_CHANGES.fetch_add(r.changes.len() as u64, Relaxed);
+    }
     slot.record = None;
     slot.generation = slot.generation.wrapping_add(1).max(1);
     m.free.push_back(index);
@@ -834,6 +878,11 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         let before = r.target;
         add(if first < before { GROWN } else { SHRUNK }, 1);
+        if first < before {
+            MIP_UPGRADE_OPENED.fetch_add(1, Relaxed);
+        } else {
+            MIP_DROP_OPENED.fetch_add(1, Relaxed);
+        }
         open_change(&mut m.store, r, first, (first, before.max(first)));
     });
 }
@@ -1681,6 +1730,7 @@ fn detile(
         add(NO_UPLOAD, 1);
         return d;
     };
+    let mut upload_bytes = 0u64;
     let mut copies = Vec::with_capacity(cpu_parts.len());
     let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
     for slice in slices {
@@ -1704,7 +1754,9 @@ fn detile(
                 // the detiling just now.
                 d.hashes.push(((level, slice), unsafe { piece_hash(data, &f, rows, row_bytes) }));
             }
-            add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
+            let op_bytes = u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth);
+            add(count, op_bytes);
+            upload_bytes += op_bytes;
             let mut f = f;
             f.Offset += at;
             copies.push((sub, f));
@@ -1721,7 +1773,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, bytes: upload_bytes });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -1756,6 +1808,12 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
     }
 }
 
+/// Existing levels to copy in ascending order. Avoid an allocation for
+/// every completed streaming change, including drops with no new levels.
+fn retained_levels(first: u32, end: u32, new: (u32, u32)) -> impl Iterator<Item = u32> {
+    (first..end).filter(move |level| !(new.0..new.1).contains(level))
+}
+
 /// The change `c` of `handle` is complete: the levels it keeps are copied on
 /// the card from the texture the handle shows into its own, which the
 /// handle shows from now on, and the drain makes the slots showing the
@@ -1764,9 +1822,23 @@ fn advance(store: &mut Store, handle: u64, r: &mut Record) {
 /// ([`Store::release`]). A change found in the store shows its texture with
 /// no copy (module comment, "Kept textures": the order).
 fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
-    let (Some(shape), Some(hosted)) = (c.shape, c.hosted) else { return };
+    let Some(shape) = c.shape else {
+        MIP_ABORTED_CHANGES.fetch_add(1, Relaxed);
+        return;
+    };
+    let Some(hosted) = c.hosted else {
+        MIP_ABORTED_CHANGES.fetch_add(1, Relaxed);
+        return;
+    };
+    let elapsed_us = c.opened_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     if c.found {
-        let Some(name) = c.name else { return };
+        let Some(name) = c.name else {
+            MIP_ABORTED_CHANGES.fetch_add(1, Relaxed);
+            return;
+        };
+        MIP_COMPLETE_COUNT.fetch_add(1, Relaxed);
+        MIP_COMPLETE_US.fetch_add(elapsed_us, Relaxed);
+        MIP_COMPLETE_MAX_US.fetch_max(elapsed_us, Relaxed);
         // The texture it shows already: the change's hold is let go.
         if r.shown.as_ref().is_some_and(|(_, _, h)| Arc::ptr_eq(h, &hosted)) {
             store.release(name, &hosted);
@@ -1803,15 +1875,15 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() {
+    let mut kept = retained_levels(c.first, layout.desc.mips, c.new).peekable();
+    if kept.peek().is_some() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 let mut bytes = 0;
-                for &level in &kept {
+                for level in kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
@@ -1832,12 +1904,13 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                 add(CARD_COPIES, subresources.len() as u64);
                 add(CARD_BYTES, bytes);
                 if !subresources.is_empty() {
-                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
+                    ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources, bytes });
                 }
             }
             None => {
                 whole = false;
                 premise(PLACE, || {
+                    let kept: Vec<_> = kept.collect();
                     format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
                 });
             }
@@ -1854,6 +1927,9 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     r.shown = Some((c.first, shape, hosted));
     (r.shown_name, r.shown_whole, r.shown_hashes) = (indexed, whole, hashes);
+    MIP_COMPLETE_COUNT.fetch_add(1, Relaxed);
+    MIP_COMPLETE_US.fetch_add(elapsed_us, Relaxed);
+    MIP_COMPLETE_MAX_US.fetch_max(elapsed_us, Relaxed);
 }
 
 /// `hosted` (of `shape`, from title level `first`) is `handle`'s texture
@@ -2036,7 +2112,7 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(f.target(), kept_cap());
+        self.limit = kept_limit_with_room(f.target(), f.used, kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -2106,6 +2182,18 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
+/// Scale just the unused texture cache down as the card fills. Keep a
+/// small reuse window until the target is exceeded. The existing heap
+/// reserve check can still evict more when a new allocation needs room.
+fn kept_limit_with_room(target: u64, used: u64, cap: Option<u64>) -> u64 {
+    let limit = kept_limit(target, cap);
+    if cap.is_some() {
+        return limit;
+    }
+    let room = target.saturating_sub(used);
+    limit.min(room / 2 + (64 << 20))
+}
+
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -2138,9 +2226,15 @@ pub(crate) fn submission() {
     if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
-    if compact_enabled() {
-        check_compaction();
+    let mode = compaction_mode();
+    with_mips(|m| {
+        m.store.trim();
+        if mode != CompactionMode::Off && COMPACT_READY.load(std::sync::atomic::Ordering::Acquire) {
+            publish_ready_in(m);
+        }
+    });
+    if mode != CompactionMode::Off {
+        check_compaction(mode);
     }
 }
 
@@ -2173,8 +2267,9 @@ pub(crate) fn submission() {
 // (`object_asked`: the object has the texture itself) and its upload has
 // gone. Textures of several planes are left where they are.
 //
-// `LARP_COMPACT_TEXTURES=0` opts out of the compaction (read once), which
-// is on by default, so it can be A/B benchmarked.
+// `LARP_COMPACT_TEXTURES=0` disables compaction; `sync` restores inline
+// relocation on the submission thread; `always` forces idle-independent
+// background compaction (default: `worker`).
 
 /// The most bytes and textures moved at one look.
 const COMPACT_MOST_BYTES: u64 = 32 << 20;
@@ -2190,11 +2285,31 @@ const COMPACT_MOST_REFUSED: u32 = 4;
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Whether the compaction runs ([`compact`]): on, unless
-/// `LARP_COMPACT_TEXTURES=0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactionMode {
+    Off,
+    Sync,
+    Worker,
+    AlwaysWorker,
+}
+
+fn compaction_mode_from(val: Option<&str>) -> CompactionMode {
+    match val.map(str::trim) {
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => CompactionMode::Off,
+        Some(v) if v.eq_ignore_ascii_case("sync") => CompactionMode::Sync,
+        Some(v) if v.eq_ignore_ascii_case("always") => CompactionMode::AlwaysWorker,
+        _ => CompactionMode::Worker,
+    }
+}
+
+fn compaction_mode() -> CompactionMode {
+    static MODE: OnceLock<CompactionMode> = OnceLock::new();
+    *MODE.get_or_init(|| compaction_mode_from(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
+}
+
+#[allow(dead_code)]
 fn compact_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPACT_TEXTURES").as_deref() != Ok("0"))
+    compaction_mode() != CompactionMode::Off
 }
 
 /// The subresources of a texture of `desc` with one plane; none for a format
@@ -2229,13 +2344,14 @@ const COMPACT_IDLE_INTERVAL: u64 = 120;
 
 /// Heap statistics take allocator locks. Check pressure first and sample
 /// fragmentation without holding up streaming workers on the handles lock.
-/// The move itself always rechecks the live handles and the allocator.
-fn check_compaction() {
-    static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let always = *COMPACT_ALWAYS.get_or_init(|| {
-        std::env::var("LARP_COMPACT_TEXTURES")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
-    });
+/// Relocation runs off-thread (`worker` default) and publishes back under
+/// re-verified handles; `LARP_COMPACT_TEXTURES=sync` keeps inline behavior.
+fn check_compaction(mode: CompactionMode) {
+    use std::sync::atomic::Ordering::Acquire;
+    if COMPACT_BUSY.load(Acquire) || COMPACT_READY.load(Acquire) {
+        return;
+    }
+    let always = mode == CompactionMode::AlwaysWorker;
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure_at(figures, always, crate::frame::current()) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
@@ -2249,10 +2365,19 @@ fn check_compaction() {
     }
     // Under pressure we can retry on the next frame if a worker is
     // publishing a change. Never stall a submission for optional upkeep.
-    if let Ok(mut guard) = MIPS.try_lock()
-        && let Some(m) = guard.as_mut()
-    {
+    let mut guard = match MIPS.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => return,
+    };
+    let Some(m) = guard.as_mut() else { return };
+    if mode == CompactionMode::Sync {
         compact(m, &sparse);
+        return;
+    }
+    let candidates = collect_compact_candidates(m, &sparse);
+    drop(guard);
+    if !candidates.is_empty() {
+        enqueue_compaction(candidates);
     }
 }
 
@@ -2270,87 +2395,260 @@ fn compaction_pressure_at(figures: Option<(u64, u64)>, always: bool, frame: u64)
     })
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
+struct CompactGroup {
+    rank: usize,
+    hosted: Arc<Hosted>,
+    name: Option<Name>,
+    handles: Vec<u64>,
+}
+
+struct CompactCandidate {
+    group: CompactGroup,
+    subresources: u32,
+}
+
+struct PreparedCompaction {
+    group: CompactGroup,
+    new: Arc<Hosted>,
+    size: u64,
+    subresources: u32,
+}
+
+static COMPACT_BUSY: AtomicBool = AtomicBool::new(false);
+static COMPACT_READY: AtomicBool = AtomicBool::new(false);
+static COMPACT_READY_QUEUE: Mutex<Vec<PreparedCompaction>> = Mutex::new(Vec::new());
+static COMPACT_JOB: (Mutex<Option<Vec<CompactCandidate>>>, std::sync::Condvar) =
+    (Mutex::new(None), std::sync::Condvar::new());
+static COMPACT_WORKER: OnceLock<()> = OnceLock::new();
+
+fn is_movable_record(r: &Record) -> bool {
+    r.changes.is_empty()
+        && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent)
+}
+
+fn store_matches_group(m: &Mips, group: &CompactGroup) -> bool {
+    match group.name {
+        // Every user of it shows it: no open change took it.
+        Some(name) => m
+            .store
+            .by_name
+            .get(&name)
+            .is_some_and(|s| Arc::ptr_eq(&s.hosted, &group.hosted) && s.users as usize == group.handles.len()),
+        None => group.handles.len() == 1,
+    }
+}
+
+fn collect_compact_candidates(m: &mut Mips, sparse: &[u64]) -> Vec<CompactCandidate> {
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
     let dropped = m.store.drop_where(frame, |s| rank(s.hosted.heap()).is_some());
     COMPACTED[2].fetch_add(dropped, Relaxed);
-    // The shown textures there, by texture: the handles showing each.
-    struct Group {
-        rank: usize,
-        hosted: Arc<Hosted>,
-        name: Option<Name>,
-        handles: Vec<u64>,
-    }
-    let mut groups: HashMap<*const Hosted, Group> = HashMap::new();
+    let mut groups: HashMap<*const Hosted, CompactGroup> = HashMap::new();
     let mut blocked: HashSet<*const Hosted> = HashSet::new();
     for (index, slot) in m.slots.iter().enumerate() {
         let Some(r) = slot.record.as_ref() else { continue };
         let Some((_, _, hosted)) = r.shown.as_ref() else { continue };
         let Some(at) = rank(hosted.heap()) else { continue };
         let key = Arc::as_ptr(hosted);
-        let movable = r.changes.is_empty()
-            && hosted.settled()
-            && r.loaded.as_ref().is_none_or(|l| l.objects == 0 && l.unsent.is_none() && l.sent);
-        if !movable {
+        if !is_movable_record(r) || !hosted.settled() {
             blocked.insert(key);
             continue;
         }
         let handle = handle_of(index as u32, slot.generation);
         groups
             .entry(key)
-            .or_insert_with(|| Group { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
+            .or_insert_with(|| CompactGroup { rank: at, hosted: hosted.clone(), name: r.shown_name, handles: Vec::new() })
             .handles
             .push(handle);
     }
-    let mut order: Vec<Group> = groups
+    let mut order: Vec<CompactGroup> = groups
         .into_iter()
-        .filter(|(key, g)| {
-            !blocked.contains(key)
-                && match g.name {
-                    // Every user of it shows it: no open change took it.
-                    Some(name) => m
-                        .store
-                        .by_name
-                        .get(&name)
-                        .is_some_and(|s| Arc::ptr_eq(&s.hosted, &g.hosted) && s.users as usize == g.handles.len()),
-                    None => g.handles.len() == 1,
-                }
-        })
+        .filter(|(key, g)| !blocked.contains(key) && store_matches_group(m, g))
         .map(|(_, g)| g)
         .collect();
     order.sort_by_key(|g| g.rank);
+    order
+        .into_iter()
+        .filter_map(|group| {
+            group.hosted.made()?;
+            let subresources = single_plane_subresources(group.hosted.desc())?;
+            Some(CompactCandidate { group, subresources })
+        })
+        .collect()
+}
+
+fn relocate_candidates(host: &crate::host::Host, candidates: Vec<CompactCandidate>) -> Vec<PreparedCompaction> {
     let (mut moved, mut bytes, mut refused) = (0usize, 0u64, 0u32);
-    for g in order {
+    let mut ready = Vec::new();
+    for candidate in candidates {
         if moved >= COMPACT_MOST_TEXTURES || bytes >= COMPACT_MOST_BYTES || refused >= COMPACT_MOST_REFUSED {
             break;
         }
-        let Some(old) = g.hosted.made() else { continue };
-        let Some(count) = single_plane_subresources(g.hosted.desc()) else { continue };
+        let Some(old) = candidate.group.hosted.made() else { continue };
         let Some((texture, size)) = crate::texheap::relocate(host, old) else {
             refused += 1;
             COMPACTED[3].fetch_add(1, Relaxed);
             continue;
         };
-        let new = g.hosted.moved(texture, size);
-        let mut ops = vec![Op::Copy { from: g.hosted.clone(), into: new.clone(), subresources: (0..count).map(|i| (i, i)).collect() }];
-        for &handle in &g.handles {
-            let Ok(r) = record_in(&mut m.slots, handle) else { continue };
-            let Some((first, shape, _)) = r.shown.clone() else { continue };
-            exchange(handle, r, first, shape.clone(), new.clone(), std::mem::take(&mut ops));
-            r.shown = Some((first, shape, new.clone()));
-        }
-        if let Some(s) = g.name.and_then(|name| m.store.by_name.get_mut(&name))
-            && Arc::ptr_eq(&s.hosted, &g.hosted)
-        {
-            s.hosted = new;
-        }
+        let new = candidate.group.hosted.moved(texture, size);
         moved += 1;
         bytes += size;
+        ready.push(PreparedCompaction {
+            group: candidate.group,
+            new,
+            size,
+            subresources: candidate.subresources,
+        });
     }
-    COMPACTED[0].fetch_add(moved as u64, Relaxed);
+    ready
+}
+
+fn publish_compaction(
+    m: &mut Mips,
+    item: PreparedCompaction,
+    apply: &mut impl FnMut(u64, &Record, u32, Arc<Shape>, Arc<Hosted>, Vec<Op>),
+) -> Option<u64> {
+    if item.group.handles.is_empty() || !item.group.hosted.settled() || !store_matches_group(m, &item.group) {
+        return None;
+    }
+    for &handle in &item.group.handles {
+        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
+        let Some((_, _, hosted)) = r.shown.as_ref() else { return None };
+        if !is_movable_record(r) || !Arc::ptr_eq(hosted, &item.group.hosted) {
+            return None;
+        }
+    }
+    let copy_bytes: u64 = (0..item.subresources)
+        .filter_map(|i| footprint(item.new.desc(), i).map(|f| f.3))
+        .sum();
+    let mut ops = vec![Op::Copy {
+        from: item.group.hosted.clone(),
+        into: item.new.clone(),
+        subresources: (0..item.subresources).map(|i| (i, i)).collect(),
+        bytes: copy_bytes,
+    }];
+    for &handle in &item.group.handles {
+        let Ok(r) = record_in(&mut m.slots, handle) else { continue };
+        let Some((first, shape, _)) = r.shown.clone() else { continue };
+        apply(handle, r, first, shape.clone(), item.new.clone(), std::mem::take(&mut ops));
+        r.shown = Some((first, shape, item.new.clone()));
+    }
+    if let Some(s) = item.group.name.and_then(|name| m.store.by_name.get_mut(&name))
+        && Arc::ptr_eq(&s.hosted, &item.group.hosted)
+    {
+        s.hosted = item.new;
+    }
+    Some(item.size)
+}
+
+/// Per-submission cap on background compaction publishes (`publish_ready_in`) so a 32 MiB
+/// worker batch smooths across frames instead of spiking a single frame's `mips_send` copy list.
+const PUBLISH_MAX_TEXTURES_PER_FRAME: u64 = 8;
+const PUBLISH_MAX_BYTES_PER_FRAME: u64 = 16 << 20;
+
+fn take_ready_within_budget<T>(
+    ready: Vec<T>,
+    size_of: impl Fn(&T) -> u64,
+    mut publish: impl FnMut(T) -> Option<u64>,
+) -> (u64, u64, Vec<T>) {
+    let (mut moved, mut bytes) = (0u64, 0u64);
+    let mut iter = ready.into_iter();
+    let mut deferred = Vec::new();
+    while let Some(item) = iter.next() {
+        let est = size_of(&item);
+        if moved >= PUBLISH_MAX_TEXTURES_PER_FRAME
+            || (moved > 0 && bytes.saturating_add(est) > PUBLISH_MAX_BYTES_PER_FRAME)
+        {
+            deferred.push(item);
+            deferred.extend(iter);
+            break;
+        }
+        if let Some(size) = publish(item) {
+            moved += 1;
+            bytes += size;
+        }
+    }
+    (moved, bytes, deferred)
+}
+
+fn publish_ready_in(m: &mut Mips) {
+    let ready = {
+        let mut q = COMPACT_READY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let batch = std::mem::take(&mut *q);
+        COMPACT_READY.store(false, std::sync::atomic::Ordering::Release);
+        batch
+    };
+    let (moved, bytes, deferred) = take_ready_within_budget(
+        ready,
+        |item| item.size,
+        |item| publish_compaction(m, item, &mut exchange),
+    );
+    if !deferred.is_empty() {
+        let mut q = COMPACT_READY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.splice(0..0, deferred);
+        COMPACT_READY.store(true, std::sync::atomic::Ordering::Release);
+    }
+    if moved > 0 {
+        COMPACTED[0].fetch_add(moved, Relaxed);
+        COMPACTED[1].fetch_add(bytes, Relaxed);
+    }
+}
+
+fn enqueue_compaction(candidates: Vec<CompactCandidate>) {
+    use std::sync::atomic::Ordering::Release;
+    COMPACT_WORKER.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("larp-mip-compact".into()).spawn(|| {
+            // SAFETY: current thread handle is valid for its own lifetime.
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            loop {
+                let candidates = {
+                    let (lock, cv) = &COMPACT_JOB;
+                    let mut job = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while job.is_none() {
+                        job = cv.wait(job).unwrap_or_else(|e| e.into_inner());
+                    }
+                    job.take().unwrap_or_default()
+                };
+                if let Some(host) = crate::host::host() {
+                    let ready = relocate_candidates(host, candidates);
+                    if !ready.is_empty() {
+                        let mut q = COMPACT_READY_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                        q.extend(ready);
+                        COMPACT_READY.store(true, Release);
+                    }
+                }
+                COMPACT_BUSY.store(false, Release);
+            }
+        });
+    });
+    let (lock, cv) = &COMPACT_JOB;
+    let mut job = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if job.is_some() {
+        return;
+    }
+    COMPACT_BUSY.store(true, Release);
+    *job = Some(candidates);
+    cv.notify_one();
+}
+
+fn compact(m: &mut Mips, sparse: &[u64]) {
+    let Some(host) = crate::host::host() else { return };
+    let candidates = collect_compact_candidates(m, sparse);
+    let ready = relocate_candidates(host, candidates);
+    let (mut moved, mut bytes) = (0u64, 0u64);
+    for item in ready {
+        if let Some(size) = publish_compaction(m, item, &mut exchange) {
+            moved += 1;
+            bytes += size;
+        }
+    }
+    COMPACTED[0].fetch_add(moved, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
 }
 
@@ -3636,7 +3934,31 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{compaction_pressure, kept_limit, kept_limit_with_room, retained_levels};
+
+    #[test]
+    fn kept_cache_tracks_headroom_without_changing_manual_limits() {
+        let target = 9920 << 20;
+        assert_eq!(kept_limit_with_room(target, 8000 << 20, None), kept_limit(target, None));
+        assert_eq!(kept_limit_with_room(target, 9664 << 20, None), 192 << 20);
+        assert_eq!(kept_limit_with_room(target, 10240 << 20, None), 64 << 20);
+        assert_eq!(kept_limit_with_room(target, 10240 << 20, Some(0)), 0);
+        assert_eq!(kept_limit_with_room(target, 10240 << 20, Some(128 << 20)), 128 << 20);
+    }
+
+    #[test]
+    fn retained_mips_include_the_peeked_level_and_exclude_exactly_the_new_range() {
+        for first in 0..=9 {
+            for start in 0..=9 {
+                for end in 0..=9 {
+                    let mut kept = retained_levels(first, 8, (start, end)).peekable();
+                    let expected: Vec<_> = (first..8).filter(|&level| level < start || level >= end).collect();
+                    assert_eq!(kept.peek(), expected.first());
+                    assert_eq!(kept.collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
@@ -3728,5 +4050,181 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+
+    #[test]
+    fn failed_upgrade_keeps_existing_shown_state_and_tracks_aborts() {
+        let before = super::completion_snapshot(false);
+        let mut store = super::Store::default();
+        let mut r = super::Record {
+            range: super::Range {
+                kind: super::Kind::InPlace,
+                texinfo: 0x1234,
+                class: 0,
+                desc: [0; 14],
+                first: 2,
+                size: 64 << 10,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: [0; 14],
+            shown: None,
+            shown_name: None,
+            shown_whole: true,
+            shown_hashes: None,
+            target: 2,
+            changes: std::collections::VecDeque::new(),
+            next_change: 1,
+            cpu_slices: std::collections::BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        };
+        let failed = super::Change {
+            id: 0,
+            first: 0,
+            new: (0, 2),
+            shape: None,
+            hosted: None,
+            open: 0,
+            issued: true,
+            done: std::collections::BTreeSet::new(),
+            name: None,
+            found: false,
+            found_hashes: None,
+            hashes: super::Hashes::new(),
+            opened_at: std::time::Instant::now(),
+        };
+        super::complete(&mut store, 1, &mut r, failed);
+        let after = super::completion_snapshot(false);
+        assert!(r.shown_whole, "failed change must not disturb prior shown flags");
+        assert!(after.aborted_changes >= before.aborted_changes + 1);
+    }
+
+    #[test]
+    fn compaction_publish_cancels_stale_group_without_exchange() {
+        assert_eq!(super::compaction_mode_from(None), super::CompactionMode::Worker);
+        assert_eq!(super::compaction_mode_from(Some("sync")), super::CompactionMode::Sync);
+        assert_eq!(super::compaction_mode_from(Some("0")), super::CompactionMode::Off);
+        assert_eq!(super::compaction_mode_from(Some("always")), super::CompactionMode::AlwaysWorker);
+
+        let desc = [0u32; 14];
+        let (shape, old_a) = crate::texevents::Hosted::test_shape_and_hosted(desc);
+        let (_, old_b) = crate::texevents::Hosted::test_shape_and_hosted(desc);
+        let (_, new_a) = crate::texevents::Hosted::test_shape_and_hosted(desc);
+        old_a.set_sent(1);
+        old_b.set_sent(1);
+
+        let make_record = |hosted: std::sync::Arc<super::Hosted>| super::Record {
+            range: super::Range {
+                kind: super::Kind::InPlace,
+                texinfo: 0x2000,
+                class: 0,
+                desc,
+                first: 0,
+                size: 64 << 10,
+                cpu_read: false,
+                shifted: false,
+                content: None,
+            },
+            key: desc,
+            shown: Some((0, shape.clone(), hosted)),
+            shown_name: None,
+            shown_whole: true,
+            shown_hashes: None,
+            target: 0,
+            changes: std::collections::VecDeque::new(),
+            next_change: 1,
+            cpu_slices: std::collections::BTreeMap::new(),
+            cpu_image: None,
+            loaded: None,
+        };
+
+        let mut m = super::Mips::default();
+        m.slots.push(super::Slot { generation: 1, record: Some(make_record(old_a.clone())) });
+        m.slots.push(super::Slot { generation: 1, record: Some(make_record(old_b.clone())) });
+        let h0 = super::handle_of(0, 1);
+        let h1 = super::handle_of(1, 1);
+
+        // Make handle 1 point to a different texture than the group expects: publish must abort atomically.
+        let prepared = super::PreparedCompaction {
+            group: super::CompactGroup {
+                rank: 0,
+                hosted: old_a.clone(),
+                name: None,
+                handles: vec![h0, h1],
+            },
+            new: new_a.clone(),
+            size: 64 << 10,
+            subresources: 1,
+        };
+        let mut applied = 0usize;
+        let res = super::publish_compaction(&mut m, prepared, &mut |_, _, _, _, _, _| {
+            applied += 1;
+        });
+        assert!(res.is_none(), "mismatched group handle must cancel publish");
+        assert_eq!(applied, 0);
+        assert!(std::sync::Arc::ptr_eq(
+            &m.slots[0].record.as_ref().unwrap().shown.as_ref().unwrap().2,
+            &old_a
+        ));
+
+        // Single valid settled handle publishes cleanly.
+        let valid = super::PreparedCompaction {
+            group: super::CompactGroup {
+                rank: 0,
+                hosted: old_a,
+                name: None,
+                handles: vec![h0],
+            },
+            new: new_a.clone(),
+            size: 64 << 10,
+            subresources: 1,
+        };
+        let ok = super::publish_compaction(&mut m, valid, &mut |_, _, _, _, _, _| {
+            applied += 1;
+        });
+        assert_eq!(ok, Some(64 << 10));
+        assert_eq!(applied, 1);
+        assert!(std::sync::Arc::ptr_eq(
+            &m.slots[0].record.as_ref().unwrap().shown.as_ref().unwrap().2,
+            &new_a
+        ));
+    }
+
+    #[test]
+    fn publish_budget_paces_texture_count_and_bytes_in_fifo_order() {
+        let items: Vec<(usize, u64)> = (0..12).map(|i| (i, 3 << 20)).collect();
+        let mut published = Vec::new();
+        let (moved, bytes, deferred) = super::take_ready_within_budget(
+            items,
+            |&(_, sz)| sz,
+            |(id, sz)| {
+                published.push(id);
+                Some(sz)
+            },
+        );
+        // 5 * 3 MiB = 15 MiB <= 16 MiB; adding 6th would be 18 MiB > 16 MiB.
+        assert_eq!(moved, 5);
+        assert_eq!(bytes, 15 << 20);
+        assert_eq!(published, vec![0, 1, 2, 3, 4]);
+        let leftover_ids: Vec<usize> = deferred.iter().map(|&(id, _)| id).collect();
+        assert_eq!(leftover_ids, vec![5, 6, 7, 8, 9, 10, 11]);
+
+        // Small items hit the 8-texture cap before hitting the 16 MiB byte cap.
+        let small: Vec<(usize, u64)> = (0..10).map(|i| (i, 512 << 10)).collect();
+        let mut published_small = Vec::new();
+        let (m2, b2, d2) = super::take_ready_within_budget(
+            small,
+            |&(_, sz)| sz,
+            |(id, sz)| {
+                published_small.push(id);
+                Some(sz)
+            },
+        );
+        assert_eq!(m2, 8);
+        assert_eq!(b2, 4 << 20);
+        assert_eq!(published_small, vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(d2.into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![8, 9]);
     }
 }

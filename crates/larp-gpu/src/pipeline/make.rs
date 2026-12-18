@@ -45,6 +45,13 @@ use std::time::{Duration, Instant};
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+/// Trace demand misses, not the tens of thousands of cache probes at boot.
+/// The key joins requests, the single maker and any concurrent waiters.
+pub(super) fn pso_trace() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_PSO_TRACE").is_some_and(|v| v == "1"))
+}
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
     shaders: Vec<Arc<Shader>>,
@@ -142,6 +149,11 @@ impl Pending {
             done.notify_all();
             return;
         }
+        let trace = (pso_trace() && self.asked.load(Ordering::Relaxed) != u64::MAX)
+            .then(Instant::now);
+        if trace.is_some() {
+            let _ = super::blobs::take_last();
+        }
         super::blobs::pipeline_key(&self.key);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
@@ -193,6 +205,7 @@ impl Pending {
             }
             made = host();
         }
+        let creation = trace.map(|start| (start.elapsed(), super::blobs::take_last()));
         let compute = made.is_some() && kept_compute;
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -219,6 +232,15 @@ impl Pending {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
         }
+        if let Some((elapsed, cached)) = creation {
+            tracing::info!(
+                key = %self.key, frame = self.asked.load(Ordering::Relaxed),
+                make_us = elapsed.as_micros() as u64, ?cached,
+                worker = std::thread::current().name().unwrap_or("title"),
+                success = self.made.get().is_some_and(Option::is_some),
+                "PSO demand creation"
+            );
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -234,6 +256,19 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether none of its programs can write memory: a graphics pipeline
+    /// whose programs' console code has no buffer, address or image store
+    /// (`Translated::stores`, `stores_by_address` and `stores_images`, each
+    /// true where the code is not known), none of them replaced
+    /// (`shader_replace`). A program not translated yet may write.
+    fn writes_nothing(&self) -> bool {
+        !self.computes()
+            && self.shaders.iter().all(|s| {
+                matches!(s.translated.get(), Some(Some(t))
+                    if !t.replaced && !t.stores && !t.stores_by_address && !t.stores_images)
+            })
     }
 
     /// What the host's driver compiles for it, a number for each of its shaders
@@ -615,6 +650,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let first_ask = p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok();
     if first_ask {
+        if pso_trace() && super::created::predicted(&p.key) && p.made.get().is_some_and(Option::is_some) {
+            tracing::info!(key = %p.key, frame, shaders = ?p.shaders, "PSO prewarm hit");
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -630,6 +668,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     if p.made.get().is_none() {
+        if first_ask && pso_trace() {
+            tracing::info!(
+                key = %p.key, frame, warmed = p.warmed.load(Ordering::Relaxed),
+                queue = p.queue_state.load(Ordering::Relaxed), quad = p.base.is_some(),
+                compute = p.computes(), held = holding_input(), shaders = ?p.shaders,
+                "PSO demand miss"
+            );
+        }
         start(p, REQUESTED);
         raise_maker(p);
         if first_ask && !holding_input() {
@@ -637,7 +683,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
         // An indirect execution waits however long its pipeline takes ([`ready_in_full`],
         // `LARP_INDIRECT_WAIT`), never dropped by `LARP_PIPELINE_WAIT_MS`'s budget.
-        if IN_FULL.get() {
+        if IN_FULL.get() && !indirect_draw_under_budget(p) {
             wait_for(p, frame);
         } else if p.base.is_some() && !p.lasting() && !quad_variant_waits() {
             // A quad mask variant not made yet is not waited for: the draw is drawn whole
@@ -683,6 +729,46 @@ pub(crate) fn ready_in_full(p: &Arc<Pending>) -> Option<&HostPipeline> {
     IN_FULL.set(false);
     made
 }
+
+/// `LARP_EXP_INDIRECT_DRAW_BUDGET` (on; `0` or `off`: every indirect
+/// execution waits for its pipeline in full, as before): with
+/// `LARP_PIPELINE_WAIT_MS` set, an indirect draw whose programs write no
+/// memory ([`Pending::writes_nothing`]) is held to the frame's budget as any
+/// other draw is, dropped for the frame past it ([`ready`]).
+///
+/// [`ready_in_full`] waits in full because the title renders GPU-driven:
+/// compute passes write the counts and arguments that later draws and
+/// dispatches read, and a dropped one left them stale (a device lost on an
+/// RX 9070 XT). A dispatch, and a draw whose programs may store, still waits
+/// in full. A draw that writes nothing but its render targets leaves no
+/// counts or arguments behind; dropped, it is missing for a frame, as a
+/// direct draw is under the budget. Its full waits were the longest freezes
+/// of a run with `pipeline_wait = 8` (a new pipeline of a mesh and a pixel
+/// program, 320 to 598 ms).
+fn indirect_draw_under_budget(p: &Pending) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let on = *ON.get_or_init(|| {
+        let on = std::env::var("LARP_EXP_INDIRECT_DRAW_BUDGET")
+            .map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off"));
+        tracing::info!(
+            on,
+            "pipelines: indirect draws that write no memory are held to the wait budget \
+             (LARP_EXP_INDIRECT_DRAW_BUDGET; with LARP_PIPELINE_WAIT_MS)"
+        );
+        on
+    });
+    if !on || pipeline_wait_budget().is_none() || p.lasting() {
+        return false;
+    }
+    let under = p.writes_nothing();
+    INDIRECT_DRAWS[usize::from(!under)].fetch_add(1, Ordering::Relaxed);
+    under
+}
+
+/// Indirect draws whose pipeline was being made when they asked, since the
+/// start ([`indirect_draw_under_budget`]): [0] held to the budget, [1]
+/// waited for in full (their programs may write memory).
+static INDIRECT_DRAWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether a draw waits for its quad mask variant being made: `LARP_QUAD_VARIANT_WAIT=1`
 /// (the earlier behaviour); by default it does not ([`ready`]).
@@ -813,6 +899,20 @@ pub(crate) fn wait_line() {
         ms(window.longest),
         ms(window.worst_frame),
     );
+    // Said again only when it changed.
+    static SAID: Mutex<[u64; 2]> = Mutex::new([0; 2]);
+    let draws = INDIRECT_DRAWS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if draws != *said {
+        *said = draws;
+        tracing::info!(
+            under_budget = draws[0],
+            in_full = draws[1],
+            "pipelines: indirect draws whose pipeline was being made, since the start: held to the \
+             budget (they write no memory), waited for in full (they may write memory) \
+             (LARP_EXP_INDIRECT_DRAW_BUDGET)"
+        );
+    }
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
@@ -976,7 +1076,15 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     note_wait(frame, waited, true);
-    if long_in_play(waited, holding_input()) {
+    if long_in_play(waited, holding_input()) && !p.computes() && keep_drawn() && p.made.get().is_some_and(Option::is_some) {
+        super::created::note_slow(&p.key);
+    }
+    if pso_trace() && !holding_input() {
+        tracing::info!(
+            key = %p.key, frame, wait_us = waited.as_micros() as u64,
+            made_here = here, "PSO demand wait"
+        );
+    } else if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -984,6 +1092,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         if nth <= 16 || nth.is_power_of_two() {
             tracing::info!(
                 ms = waited.as_millis() as u64,
+                key = %p.key,
+                frame,
+                success = p.made.get().is_some_and(Option::is_some),
                 made_by_this_thread = here,
                 compute = p.computes(),
                 lasting = p.lasting(),
@@ -1006,7 +1117,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 }
 
 /// A wait for a pipeline long enough to be seen as a hitch.
-const LONG_WAIT: Duration = Duration::from_millis(250);
+const LONG_WAIT: Duration = Duration::from_millis(8);
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
 /// once the title has its input (while it is held at its menu every draw
@@ -1321,7 +1432,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(super) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -2642,6 +2753,22 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "reads a local pipeline inventory for offline PSO coverage analysis"]
+    fn inventory_for_pso_trace() {
+        let dir = std::env::var_os("LARP_LIST_BENCH_DIR").expect("pipeline cache directory");
+        super::super::blobs::use_pipeline_cache(dir.into());
+        let list = super::super::created::list();
+        assert!(!list.is_empty());
+        for record in list {
+            let Some(graphics) = record.graphics() else { continue };
+            let key = key_of(record.shaders.iter().map(|(s, h)| (*s, h.as_str())), Some(&graphics));
+            let stages = record.shaders.iter().map(|(_, h)| h.as_str()).collect::<Vec<_>>().join(",");
+            let targets = blake3::hash(graphics.target_set().as_bytes());
+            println!("PSO {key} {} {stages} {}", quad_key(&key), &targets.to_hex()[..16]);
+        }
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {

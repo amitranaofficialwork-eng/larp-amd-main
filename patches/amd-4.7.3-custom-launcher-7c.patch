@@ -1,0 +1,427 @@
+--- a/bin/launch2.ps1
++++ b/bin/launch2.ps1
+@@ -315,5 +315,5 @@
+     # that is still there a minute later is ended.
+     $results = Join-Path $env:LARP_DATA_DIR 'benchmark\results.csv'
+-    $lines = { if (Test-Path $results) { @(Get-Content $results).Count } else { 0 } }
++    $lines = { if (Test-Path $results) { @(Import-Csv -LiteralPath $results).Count } else { 0 } }
+     $before = & $lines
+     Write-Host "benchmark: $BenchRuns run(s); get into the world (Enter at the title screen), the rides start by themselves"
+--- a/bin/launcher2.ps1
++++ b/bin/launcher2.ps1
+@@ -1289,26 +1289,50 @@
+ }
+ function Preset-List {
++    $referenceSettings = [ordered]@{
++        resolution = '1920x1080'; frame_rate = '60'; borderless = 'on'; antilag2 = 'on'
++        upscaler = 'off'; upscaler_sharpening = '0.5'
++        frame_generator = 'default'
++        global_illumination_quality = 'medium'; depth_of_field = 'off'; vignette = 'off'
++        first_person = 'off'; motion_blur = 'off'
++    }
++    $balancedSettings = [ordered]@{
++        resolution = '1920x1080'; frame_rate = '30'; borderless = 'on'; antilag2 = 'on'
++        upscaler = 'fsr'; upscaler_mode = 'quality'; upscaler_sharpening = '0.4'
++        frame_generation = 'off'; texture_detail = 'full'
++        depth_of_field = 'off'; vignette = 'off'; dark_edges = 'on'; heat_haze = 'on'
++        first_person = 'off'; motion_blur = 'off'; global_illumination_quality = 'medium'
++        directional_shadow_quality = 'medium'; local_shadow_quality = 'medium'; shadow_soft_shadows = 'medium'
++        mirror_quality = 'high'; reflection_quality = 'medium'; tessellation = 'high'
++        water_lighting_quality = 'high'; water_reflection_ssr = 'on'
++    }
+     @(
+         [ordered]@{
+             id = 'bench'
++            defer_lists = 'on'
+             group = 'Benchmarking'
+-            name = 'Benchmark Baseline (Series X · 1080p Native · 60 Cap)'
+-            about = 'Your saved benchmark config: Series X, 1080p Native TAAU, 60 FPS cap, FG off, DISPLAY_SIZE=1920x1080, HEAP_DIRECT=1.'
++            name = 'Reference | X 1080p TAAU | 60 cap'
++            about = 'Compare Route 1 runs here. HDR on, frame generation off, no forced VSync or VRAM limit.'
+             console = 'x'
+             advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1'
+             hdr = 'on'
+-            settings = [ordered]@{
+-                resolution = '1920x1080'; frame_rate = '60'; borderless = 'on'; antilag2 = 'on'
+-                upscaler = 'off'; upscaler_sharpening = '0.5'
+-                frame_generator = 'default'
+-                global_illumination_quality = 'medium'; depth_of_field = 'off'; vignette = 'off'
+-                first_person = 'off'; motion_blur = 'off'
+-            }
++            settings = $referenceSettings
+         },
+         [ordered]@{
+-            id = 'x1080'
++            id = 'timing'
++            defer_lists = 'on'
++            group = 'Benchmarking'
++            name = 'GPU Profile | X 1080p TAAU | 60 cap'
++            about = 'Select Apply, then run Route 1 from Benchmark. Records GPU timings and per-frame CSVs. Switch back to Reference for FPS.'
++            console = 'x'
++            advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; LOG=info; CARD_TIMES=1; BENCH_PROFILE=heap'
++            hdr = 'on'
++            settings = $referenceSettings
++        },
++        [ordered]@{
++            id = 'xnative'
++            defer_lists = 'on'
+             group = 'Play Presets (30 FPS target, VSync on)'
+-            name = 'Series X · 1080p · Console Parity (30 FPS)'
+-            about = 'Series X base lighting, RT & shadows at 1080p using FSR 3.1 Quality (720p->1080p), 30 FPS cap.'
++            name = 'X Clarity | Native 1080p TAAU'
++            about = 'Start here for sharp edges and reflections. Full textures and Series X lighting. Switch to X Lighting if heavy scenes dip.'
+             console = 'x'
+             advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
+@@ -1316,5 +1340,5 @@
+             settings = [ordered]@{
+                 resolution = '1920x1080'; frame_rate = '30'; borderless = 'on'; antilag2 = 'on'
+-                upscaler = 'fsr'; upscaler_mode = 'quality'; upscaler_sharpening = '0.5'
++                upscaler = 'off'
+                 frame_generation = 'off'; texture_detail = 'full'
+                 depth_of_field = 'off'; vignette = 'off'; dark_edges = 'on'; heat_haze = 'on'
+@@ -1323,8 +1347,48 @@
+         },
+         [ordered]@{
++            id = 'x1080'
++            defer_lists = 'on'
++            group = 'Play Presets (30 FPS target, VSync on)'
++            name = 'X Lighting | 1080p FSR Quality'
++            about = 'Series X lighting and shadows. Reconstructs 1080p from 720p to reduce GPU work.'
++            console = 'x'
++            advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
++            hdr = 'on'
++            settings = [ordered]@{
++                resolution = '1920x1080'; frame_rate = '30'; borderless = 'on'; antilag2 = 'on'
++                upscaler = 'fsr'; upscaler_mode = 'quality'; upscaler_sharpening = '0.4'
++                frame_generation = 'off'; texture_detail = 'full'
++                depth_of_field = 'off'; vignette = 'off'; dark_edges = 'on'; heat_haze = 'on'
++                first_person = 'off'; motion_blur = 'off'; global_illumination_quality = 'medium'
++            }
++        },
++        [ordered]@{
++            id = 'sbalanced'
++            defer_lists = 'on'
++            group = 'Play Presets (30 FPS target, VSync on)'
++            name = 'S Balanced | 1080p FSR Quality'
++            about = 'For busy drives. 720p input, medium shadows and reflections, high mirrors and full textures. Uses title texture limits.'
++            console = 's'
++            advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
++            hdr = 'on'
++            settings = $balancedSettings
++        },
++        [ordered]@{
++            id = 'sdrive'
++            defer_lists = 'off'
++            group = 'Play Presets (30 FPS target, VSync on)'
++            name = 'S Streaming | 1080p FSR Quality'
++            about = 'If roads or cars load late, try this instead of S Balanced. Same image settings, multi-threaded draw lists off. May lower FPS.'
++            console = 's'
++            advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
++            hdr = 'on'
++            settings = $balancedSettings
++        },
++        [ordered]@{
+             id = 's1080'
++            defer_lists = 'on'
+             group = 'Play Presets (30 FPS target, VSync on)'
+-            name = 'Series S · 1080p · High Shadows & Reflections (30 FPS)'
+-            about = 'Lighter Series S base with High shadows/mirrors/tessellation, Medium reflections, Ultra textures & FSR Quality.'
++            name = 'S Detail | 1080p FSR Quality'
++            about = '720p input. High shadows and mirrors, medium reflections and ultra character and vehicle textures. Higher memory demand.'
+             console = 's'
+             advanced = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
+@@ -1332,5 +1396,5 @@
+             settings = [ordered]@{
+                 resolution = '1920x1080'; frame_rate = '30'; borderless = 'on'; antilag2 = 'on'
+-                upscaler = 'fsr'; upscaler_mode = 'quality'; upscaler_sharpening = '0.5'
++                upscaler = 'fsr'; upscaler_mode = 'quality'; upscaler_sharpening = '0.4'
+                 frame_generation = 'off'; texture_detail = 'full'
+                 depth_of_field = 'off'; vignette = 'off'; dark_edges = 'on'; heat_haze = 'on'
+@@ -1344,7 +1408,8 @@
+         [ordered]@{
+             id = 's1440'
++            defer_lists = 'on'
+             group = 'Play Presets (30 FPS target, VSync on)'
+-            name = 'Series S · 1440p · High Res (30 FPS)'
+-            about = 'Series S rendered via FSR 3.1 Quality (960p->1440p) for sharper image at 30 FPS (updates DISPLAY_SIZE=2560x1440).'
++            name = 'S Resolution | 1440p FSR Quality'
++            about = '960p input. Series S defaults for shadows and reflections. Higher output resolution than the 1080p presets.'
+             console = 's'
+             advanced = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240'
+@@ -1352,5 +1417,5 @@
+             settings = [ordered]@{
+                 resolution = '2560x1440'; frame_rate = '30'; borderless = 'on'; antilag2 = 'on'
+-                upscaler = 'fsr'; upscaler_mode = 'quality'; upscaler_sharpening = '0.5'
++                upscaler = 'fsr'; upscaler_mode = 'quality'; upscaler_sharpening = '0.4'
+                 frame_generation = 'off'; texture_detail = 'full'
+                 depth_of_field = 'off'; vignette = 'off'; dark_edges = 'on'; heat_haze = 'on'
+@@ -1361,12 +1426,19 @@
+ }
+ function Preset-Active($p) {
++    if ($values['launcher:defer_lists'] -ne $p.defer_lists) { return $false }
+     if ($values['state:console'] -ne $p.console) { return $false }
+     if ($values['launcher:hdr'] -ne $p.hdr) { return $false }
+     if ($values['launcher:advanced'] -ne $p.advanced) { return $false }
+-    foreach ($k in $p.settings.Keys) { if ($values["settings:$k"] -ne [string]$p.settings[$k]) { return $false } }
++    foreach ($id in $rowsById.Keys) {
++        $row = $rowsById[$id]
++        if ($row.src -ne 'settings') { continue }
++        $expected = if ($p.settings.Contains($row.k)) { [string]$p.settings[$row.k] } else { Default-Of $row }
++        if ($values[$id] -ne $expected) { return $false }
++    }
+     $true
+ }
+ function Apply-Preset($p, [bool]$playNow = $false) {
+     foreach ($id in @($rowsById.Keys)) { if ($rowsById[$id].src -eq 'settings') { $values[$id] = Default-Of $rowsById[$id] } }
++    $values['launcher:defer_lists'] = $p.defer_lists
+     $values['state:console'] = $p.console
+     $values['launcher:hdr'] = $p.hdr
+@@ -1379,5 +1451,5 @@
+ function Show-Presets {
+     $c = $ui.Content
+-    $note = Text 'One-click switch between your saved benchmark baseline and 30 FPS target play presets with VSync and a 10 GiB soft budget (auto-updates settings.ini, console profile x/s, and DISPLAY_SIZE).' 13 $muted
++    $note = Text 'Play targets 30 FPS with VSync, HDR, full textures and a soft 10 GiB budget. Applying a preset resets picture settings, draw list mode and Advanced switches. Output sizes refer to the game image.' 13 $muted
+     $note.Margin = '0,4,0,8'; [void]$c.Children.Add($note)
+     $grp = ''
+--- /dev/null
++++ b/presets/settings.series-s.1080p-balanced.ini
+@@ -0,0 +1,31 @@
++; S Balanced | 1080p FSR Quality | 30 FPS target
++; Console s, HDR on
++; defer_lists = on
++; advanced = NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240
++; Use the launcher Presets page to apply picture and launch settings together.
++
++[picture]
++resolution = 1920x1080
++frame_rate = 30
++borderless = on
++antilag2 = on
++upscaler = fsr
++upscaler_mode = quality
++upscaler_sharpening = 0.4
++frame_generation = off
++texture_detail = full
++depth_of_field = off
++vignette = off
++dark_edges = on
++heat_haze = on
++first_person = off
++motion_blur = off
++global_illumination_quality = medium
++directional_shadow_quality = medium
++local_shadow_quality = medium
++shadow_soft_shadows = medium
++mirror_quality = high
++reflection_quality = medium
++tessellation = high
++water_lighting_quality = high
++water_reflection_ssr = on
+--- a/presets/settings.series-s.1080p-play.ini
++++ b/presets/settings.series-s.1080p-play.ini
+@@ -1,18 +1,7 @@
+-; =============================================================================
+-; RX 6750 XT — Xbox Series S 1080p "Max Polish + Rock-Solid >= 30 FPS" Preset
+-; =============================================================================
+-; How to use:
+-;   1. Copy-paste this entire file into:
+-;      E:\Archives\larp-amd-4.7.3 - Amit\data\7952987A\settings.ini
+-;   2. Launch with series-s.cmd (or set first line of launcher.ini to: s)
+-;   3. Keep launcher.ini at: DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1
+-;
+-; WARNING: NEVER set upscaler_mode = native on Series S (crashes at boot).
+-;
+-; Notes:
+-;   - Series S lighter lighting/RT baseline gives RX 6750 XT extra headroom,
+-;     so reflection_quality & shadow sliders are pushed up safely.
+-;   - frame_rate = 30 is dead-locked; you can also try frame_rate = 40 here.
+-; =============================================================================
++; S Detail | 1080p FSR Quality | 30 FPS target
++; Console s, HDR on
++; defer_lists = on
++; advanced = NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240
++; Use the launcher Presets page to apply picture and launch settings together.
+ 
+ [picture]
+@@ -20,20 +9,16 @@
+ frame_rate = 30
+ borderless = on
++antilag2 = on
+ upscaler = fsr
+ upscaler_mode = quality
+-upscaler_sharpening = 0.5
++upscaler_sharpening = 0.4
+ frame_generation = off
+-antilag2 = on
+ texture_detail = full
+ depth_of_field = off
+ vignette = off
+-; Set depth_of_field = on / vignette = on above if you prefer them (vignette = on is also slightly faster, compiles only post-FX shaders once).
+ dark_edges = on
+ heat_haze = on
+ first_person = off
+ motion_blur = off
+-gamma = 15
+-
+-[untested]
+ global_illumination_quality = medium
+ directional_shadow_quality = high
+--- /dev/null
++++ b/presets/settings.series-s.1080p-streaming.ini
+@@ -0,0 +1,31 @@
++; S Streaming | 1080p FSR Quality | 30 FPS target
++; Console s, HDR on
++; defer_lists = off
++; advanced = NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240
++; Use the launcher Presets page to apply picture and launch settings together.
++
++[picture]
++resolution = 1920x1080
++frame_rate = 30
++borderless = on
++antilag2 = on
++upscaler = fsr
++upscaler_mode = quality
++upscaler_sharpening = 0.4
++frame_generation = off
++texture_detail = full
++depth_of_field = off
++vignette = off
++dark_edges = on
++heat_haze = on
++first_person = off
++motion_blur = off
++global_illumination_quality = medium
++directional_shadow_quality = medium
++local_shadow_quality = medium
++shadow_soft_shadows = medium
++mirror_quality = high
++reflection_quality = medium
++tessellation = high
++water_lighting_quality = high
++water_reflection_ssr = on
+--- a/presets/settings.series-s.1440p-play.ini
++++ b/presets/settings.series-s.1440p-play.ini
+@@ -1,19 +1,7 @@
+-; =============================================================================
+-; RX 6750 XT — Xbox Series S 1440p "Sharpest Image @ >= 30 FPS" Preset
+-; =============================================================================
+-; How to use:
+-;   1. Copy-paste this entire file into:
+-;      E:\Archives\larp-amd-4.7.3 - Amit\data\7952987A\settings.ini
+-;   2. Launch with series-s.cmd (or set first line of launcher.ini to: s)
+-;   3. In launcher.ini, change DISPLAY_SIZE=1920x1080 to:
+-;        DISPLAY_SIZE=2560x1440
+-;      (Remember to change it back to 1920x1080 for Series X benchmarking!)
+-;
+-; WARNING: NEVER set upscaler_mode = native on Series S (crashes at boot).
+-;
+-; Notes:
+-;   - FSR 3.1.6 Quality renders 1712x960 internally and upscales to 1440p.
+-;   - If any scene dips below 30 FPS, switch upscaler_mode = balanced (1488x832).
+-; =============================================================================
++; S Resolution | 1440p FSR Quality | 30 FPS target
++; Console s, HDR on
++; defer_lists = on
++; advanced = NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240
++; Use the launcher Presets page to apply picture and launch settings together.
+ 
+ [picture]
+@@ -21,19 +9,15 @@
+ frame_rate = 30
+ borderless = on
++antilag2 = on
+ upscaler = fsr
+ upscaler_mode = quality
+-upscaler_sharpening = 0.5
++upscaler_sharpening = 0.4
+ frame_generation = off
+-antilag2 = on
+ texture_detail = full
+ depth_of_field = off
+ vignette = off
+-; Set depth_of_field = on / vignette = on above if you prefer them (vignette = on is also slightly faster, compiles only post-FX shaders once).
+ dark_edges = on
+ heat_haze = on
+ first_person = off
+ motion_blur = off
+-gamma = 15
+-
+-[untested]
+ global_illumination_quality = medium
+--- /dev/null
++++ b/presets/settings.series-x.1080p-native.ini
+@@ -0,0 +1,21 @@
++; X Clarity | Native 1080p TAAU | 30 FPS target
++; Console x, HDR on
++; defer_lists = on
++; advanced = NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240
++; Use the launcher Presets page to apply picture and launch settings together.
++
++[picture]
++resolution = 1920x1080
++frame_rate = 30
++borderless = on
++antilag2 = on
++upscaler = off
++frame_generation = off
++texture_detail = full
++depth_of_field = off
++vignette = off
++dark_edges = on
++heat_haze = on
++first_person = off
++motion_blur = off
++global_illumination_quality = medium
+--- a/presets/settings.series-x.1080p-play.ini
++++ b/presets/settings.series-x.1080p-play.ini
+@@ -1,19 +1,7 @@
+-; =============================================================================
+-; RX 6750 XT — Xbox Series X "Max Fidelity @ >= 30 FPS Min" Preset
+-; =============================================================================
+-; How to use:
+-;   1. Copy-paste this entire file into:
+-;      E:\Archives\larp-amd-4.7.3 - Amit\data\7952987A\settings.ini
+-;   2. Launch with series-x.cmd (or set first line of launcher.ini to: x)
+-;   3. Keep launcher.ini at: DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1
+-;
+-; Notes:
+-;   - FSR 3.1.6 Quality renders 1280x720 internally and reconstructs 1080p
+-;     much cleaner than Game Default (TAAU), giving ~29-32+ FPS 1% lows while
+-;     preserving Series X world lighting/RT/shadows/textures.
+-;   - If a rare heavy city block dips to 28 FPS, change ONLY:
+-;       upscaler_mode = balanced
+-;     (or under [untested], set rt_dynamic_shadows = off)
+-; =============================================================================
++; X Lighting | 1080p FSR Quality | 30 FPS target
++; Console x, HDR on
++; defer_lists = on
++; advanced = NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; VSYNC=1; CARD_BUDGET_MB=10240
++; Use the launcher Presets page to apply picture and launch settings together.
+ 
+ [picture]
+@@ -21,22 +9,15 @@
+ frame_rate = 30
+ borderless = on
++antilag2 = on
+ upscaler = fsr
+ upscaler_mode = quality
+-upscaler_sharpening = 0.5
++upscaler_sharpening = 0.4
+ frame_generation = off
+-antilag2 = on
+ texture_detail = full
+ depth_of_field = off
+ vignette = off
+-; Set depth_of_field = on / vignette = on above if you prefer them (vignette = on is also slightly faster, compiles only post-FX shaders once).
+ dark_edges = on
+ heat_haze = on
+ first_person = off
+ motion_blur = off
+-gamma = 15
+-
+-[untested]
+ global_illumination_quality = medium
+-; Leave all other Series X console defaults untouched (high shadows/mirrors/tessellation/BVH/water).
+-; Fallback if you still see rare sub-30 dips even on balanced:
+-; rt_dynamic_shadows = off

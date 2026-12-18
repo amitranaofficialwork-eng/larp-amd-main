@@ -6,6 +6,7 @@ use std::time::Instant;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRANSFERS: AtomicBool = AtomicBool::new(false);
+static PIECES: AtomicBool = AtomicBool::new(false);
 
 macro_rules! metrics {
     ($($key:ident),+ $(,)?) => {
@@ -70,6 +71,51 @@ metrics!(
     EligibleSources,
     ScopedSources,
     FallbackSources,
+    MipOpenUs,
+    MipEncodeUs,
+    MipReadReuse,
+    MipTransitions,
+    MipTextures,
+    MipDetiles,
+    MipScratchTransitions,
+    MipDetileRecordUs,
+    MipCopyRecordUs,
+    MipBarrierRecordUs,
+    MipSubmitUs,
+    MipUploadOps,
+    MipGpuUploadOps,
+    MipCopyOps,
+    MipCopyRegions,
+    MipUploadBytes,
+    MipGpuUploadBytes,
+    MipCopyBytes,
+    MipUniqueUploads,
+    MipReadPoolMisses,
+    MipDetileScratchMisses,
+    MipDetileUploadMisses,
+    SmallPiecesUs,
+    SmallOwnedTakeUs,
+    SmallCopySendUs,
+    SmallReadbackUs,
+    HeapCutUs,
+    PiecesTakeUs,
+    PiecesSparseUs,
+    PiecesCopyUs,
+    PiecesTakeLockUs,
+    PiecesTakeSettleUs,
+    PiecesTakeReapUs,
+    PiecesHoldMakeNs,
+    PiecesHoldReleaseNs,
+    PiecesHoldUploadNs,
+    PiecesHoldPublishNs,
+    PiecesHoldFillNs,
+    PiecesHoldAccessNs,
+    PiecesHoldTakeNs,
+    PiecesNewBufferNs,
+    PiecesSparseSpanNs,
+    PiecesInvalidateNs,
+    PiecesRoomWaits,
+    PiecesRoomTimeouts,
 );
 use Metric::*;
 type Counts = [u64; NAMES.len()];
@@ -86,10 +132,41 @@ pub(crate) fn transfers() -> bool {
     TRANSFERS.load(Relaxed)
 }
 
+/// Only the dedicated transfer profile reads clocks on producer threads.
+/// Accumulate nanoseconds so frequent sub-microsecond holds remain visible.
+pub(crate) struct PiecesTimer(Option<Instant>, Metric);
+
+pub(crate) fn pieces_profiling() -> bool {
+    PIECES.load(Relaxed)
+}
+
+impl PiecesTimer {
+    #[inline]
+    pub(crate) fn start(key: Metric) -> Self {
+        Self(pieces_profiling().then(Instant::now), key)
+    }
+}
+
+impl Drop for PiecesTimer {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(start) = self.0 {
+            add(self.1, start.elapsed().as_nanos() as u64);
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn add(key: Metric, count: u64) {
     if count != 0 {
         COUNTERS[key as usize].fetch_add(count, Relaxed);
+    }
+}
+
+/// Measure part of a larger stage without resetting its timer.
+pub(crate) fn elapsed(clock: Option<Instant>, key: Metric) {
+    if let Some(start) = clock {
+        add(key, start.elapsed().as_micros() as u64);
     }
 }
 
@@ -106,6 +183,13 @@ fn take() -> Counts {
     COUNTERS.each_ref().map(|v| v.swap(0, Relaxed))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Heap,
+    Pieces,
+    Full,
+}
+
 #[derive(Default)]
 pub struct Profile {
     sampling: bool,
@@ -115,13 +199,14 @@ pub struct Profile {
 
 impl Profile {
     /// Called before the first interval of each route, including its lead-in.
-    /// Opt in via LARP_BENCH_PROFILE=heap (transfers) or 1 (full).
+    /// LARP_BENCH_PROFILE=heap (transfers), pieces (also time STATE), or 1 (full).
     pub fn begin(&mut self) {
         let Ok(value) = std::env::var("LARP_BENCH_PROFILE") else {
             return;
         };
         match value.trim().to_ascii_lowercase().as_str() {
-            "heap" => self.start_transfer_mode(true),
+            "heap" => self.start_mode(Mode::Heap),
+            "pieces" => self.start_mode(Mode::Pieces),
             "1" | "on" | "true" => self.start(),
             _ => {}
         }
@@ -129,18 +214,19 @@ impl Profile {
 
     #[doc(hidden)]
     pub fn start(&mut self) {
-        self.start_transfer_mode(false);
+        self.start_mode(Mode::Full);
     }
 
-    fn start_transfer_mode(&mut self, transfers_only: bool) {
+    fn start_mode(&mut self, mode: Mode) {
         if self.samples.is_empty() {
             self.samples.reserve(4096);
         }
         self.sampling = true;
-        self.transfers_only = transfers_only;
+        self.transfers_only = mode != Mode::Full;
         take();
+        PIECES.store(mode == Mode::Pieces, Relaxed);
         TRANSFERS.store(true, Relaxed);
-        ACTIVE.store(!transfers_only, Relaxed);
+        ACTIVE.store(!self.transfers_only, Relaxed);
     }
 
     pub fn present(&mut self, measured: bool) {
@@ -160,6 +246,7 @@ impl Profile {
         }
         ACTIVE.store(false, Relaxed);
         TRANSFERS.store(false, Relaxed);
+        let pieces = PIECES.swap(false, Relaxed);
         if self.samples.len() != frames.len() {
             tracing::warn!(
                 samples = self.samples.len(),
@@ -193,6 +280,37 @@ impl Profile {
             "ride profile: direct writes"
         );
         let avg = |key: Metric| total[key as usize] as f64 / (1000.0 * frames.len().max(1) as f64);
+        let mb = |key: Metric| total[key as usize] as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            textures = total[MipTextures as usize],
+            reused_reads = total[MipReadReuse as usize],
+            texture_transitions = total[MipTransitions as usize],
+            detiles = total[MipDetiles as usize],
+            scratch_transitions = total[MipScratchTransitions as usize],
+            open_ms = avg(MipOpenUs),
+            resolve_ms = avg(MipResolveUs) - avg(MipOpenUs),
+            encode_ms = avg(MipEncodeUs),
+            close_queue_ms = avg(MipRecordUs) - avg(MipEncodeUs),
+            "ride profile: mip totals and CPU ms per frame"
+        );
+        tracing::info!(
+            detile_record_ms = avg(MipDetileRecordUs),
+            copy_record_ms = avg(MipCopyRecordUs),
+            barrier_record_ms = avg(MipBarrierRecordUs),
+            submit_ms = avg(MipSubmitUs),
+            upload_ops = total[MipUploadOps as usize],
+            gpu_upload_ops = total[MipGpuUploadOps as usize],
+            copy_ops = total[MipCopyOps as usize],
+            copy_regions = total[MipCopyRegions as usize],
+            upload_mb = mb(MipUploadBytes),
+            gpu_upload_mb = mb(MipGpuUploadBytes),
+            copy_mb = mb(MipCopyBytes),
+            unique_uploads = total[MipUniqueUploads as usize],
+            read_pool_misses = total[MipReadPoolMisses as usize],
+            detile_scratch_misses = total[MipDetileScratchMisses as usize],
+            detile_upload_misses = total[MipDetileUploadMisses as usize],
+            "ride profile: mip encode breakdown and volumes"
+        );
         tracing::info!(
             early_heap_ms = avg(EarlyHeapUs),
             late_heap_ms = avg(HeapSendUs),
@@ -202,8 +320,37 @@ impl Profile {
             mip_resolve_ms = avg(MipResolveUs),
             mip_record_ms = avg(MipRecordUs),
             mip_publish_ms = avg(MipSlotsUs),
+            small_pieces_ms = avg(SmallPiecesUs),
+            small_owned_take_ms = avg(SmallOwnedTakeUs),
+            small_copy_send_ms = avg(SmallCopySendUs),
+            small_readback_ms = avg(SmallReadbackUs),
+            heap_cut_ms = avg(HeapCutUs),
+            pieces_take_ms = avg(PiecesTakeUs),
+            pieces_sparse_ms = avg(PiecesSparseUs),
+            pieces_copy_ms = avg(PiecesCopyUs),
+            pieces_take_lock_ms = avg(PiecesTakeLockUs),
+            pieces_take_settle_ms = avg(PiecesTakeSettleUs),
+            pieces_take_reap_ms = avg(PiecesTakeReapUs),
             "ride profile: transfer CPU ms per frame"
         );
+        if pieces {
+            let ms = |key: Metric| avg(key) / 1000.0;
+            tracing::info!(
+                make_ms = ms(PiecesHoldMakeNs),
+                release_ms = ms(PiecesHoldReleaseNs),
+                upload_ms = ms(PiecesHoldUploadNs),
+                publish_ms = ms(PiecesHoldPublishNs),
+                fill_ms = ms(PiecesHoldFillNs),
+                access_ms = ms(PiecesHoldAccessNs),
+                take_ms = ms(PiecesHoldTakeNs),
+                nested_new_buffer_ms = ms(PiecesNewBufferNs),
+                nested_sparse_span_ms = ms(PiecesSparseSpanNs),
+                nested_invalidate_ms = ms(PiecesInvalidateNs),
+                room_waits = total[PiecesRoomWaits as usize],
+                room_timeouts = total[PiecesRoomTimeouts as usize],
+                "ride profile: pieces mutex hold ms per frame and upload wait counts"
+            );
+        }
         if !self.transfers_only {
             // Report the effective switch even on routes without any copies.
             // Only the counts establish actual use.
@@ -253,17 +400,33 @@ impl Profile {
 #[test]
 fn lead_in_is_discarded_and_cancelling_stops_sampling() {
     let mut profile = Profile::default();
-    profile.start_transfer_mode(true);
+    profile.start_mode(Mode::Heap);
+    assert!(transfers() && !active() && !pieces_profiling());
+    profile.start_mode(Mode::Pieces);
     assert!(transfers());
     assert!(!active());
+    assert!(PIECES.load(Relaxed));
+    let timer = PiecesTimer::start(PiecesHoldMakeNs);
+    assert!(timer.0.is_some());
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    drop(timer);
     add(ScatterBytes, 2048);
+    add(MipReadReuse, 4);
+    add(MipTransitions, 3);
+    add(MipDetiles, 2);
     profile.present(true);
+    assert!(profile.samples[0][PiecesHoldMakeNs as usize] >= 1_000_000);
     assert_eq!(profile.samples[0][ScatterBytes as usize], 2048);
+    assert_eq!(profile.samples[0][MipReadReuse as usize], 4);
+    assert_eq!(profile.samples[0][MipTransitions as usize], 3);
+    assert_eq!(profile.samples[0][MipDetiles as usize], 2);
     drop(profile);
     assert!(!transfers());
+    assert!(!PIECES.load(Relaxed));
     let mut profile = Profile::default();
     profile.start();
     assert!(active() && transfers());
+    assert!(PiecesTimer::start(PiecesHoldMakeNs).0.is_none());
     add(ConstantCopies, 3);
     profile.present(false);
     add(ConstantCopies, 1);
@@ -280,6 +443,7 @@ impl Drop for Profile {
         if self.sampling {
             ACTIVE.store(false, Relaxed);
             TRANSFERS.store(false, Relaxed);
+            PIECES.store(false, Relaxed);
         }
     }
 }

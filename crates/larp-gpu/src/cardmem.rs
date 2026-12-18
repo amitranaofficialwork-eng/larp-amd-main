@@ -29,14 +29,9 @@
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
 //!   ([`may_place`], asked when a copy is made);
-//! - the title's own demand is left to the title, which bounds it by its
-//!   stream budget: that budget stepped down while the world ran had the
-//!   title retry refused loads tens of thousands of times a frame and shed
-//!   slowly, so nothing here moves it; the player can ask for coarser
-//!   streamed textures (the texture detail, [`ask_texture_drop`]), and the
-//!   streaming pressure ([`Pressure`]) thins far textures first while the
-//!   pool refuses or the card is past its target, which the title then
-//!   streams by its own level choice;
+//! - the pager manages the stream budget. The active title hook applies
+//!   the player's [`texture_drop`]. [`Pressure`] measures refusals and card
+//!   pressure independently of that choice.
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -96,14 +91,24 @@ pub(crate) fn class(pool: Pool) -> Class {
 
 /// The budget the launch asked for, in bytes; 0: the system's.
 static ASKED: AtomicU64 = AtomicU64::new(0);
+static PEAK_USED: AtomicU64 = AtomicU64::new(0);
 
 /// The launch names a budget of the card's memory (`larp run
 /// --card-budget`), in bytes: it takes the place of the system's where it
 /// is lower. Call before the title runs.
 pub fn ask(budget: Option<u64>) {
+    let budget = budget.or_else(|| {
+        std::env::var("LARP_CARD_BUDGET_MB")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|mb| *mb > 0)?
+            .checked_mul(1 << 20)
+    });
     ASKED.store(budget.unwrap_or(0), Relaxed);
     if let Some(b) = budget {
-        tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
+        tracing::info!("card memory: requested budget {} MiB, limited by the system budget", b >> 20);
     }
 }
 
@@ -184,8 +189,15 @@ fn refresh_look(l: &mut Look) {
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
-        add(LOOKS_OVER, 1);
+    if let Some(f) = l.figures {
+        let old = PEAK_USED.fetch_max(f.used, Relaxed);
+        if f.used >= 10 << 30 && old < 10 << 30 {
+            tracing::warn!(card_mb = f.used >> 20, system_mb = f.system >> 20, target_mb = f.target() >> 20,
+                "card memory: first sample at or above 10 GiB");
+        }
+        if f.used > f.target() {
+            add(LOOKS_OVER, 1);
+        }
     }
 }
 
@@ -263,9 +275,8 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     }
 }
 
-/// The streaming pressure: how far the streamed textures are thinned below
-/// the title's choice, by distance ([`adaptive_drop`]), so the title's
-/// streamed pool and the card hold what is near and needed now.
+/// Streaming pressure for reporting and the optional [`band_drop`] policy.
+/// The stream_band hook in apps/larp reads only [`texture_drop`].
 ///
 /// The title's streaming is sized for a console's memory. On a small card
 /// its pool fills, and the title then retries the loads refused at the
@@ -374,7 +385,7 @@ impl Pressure {
     }
 }
 
-/// [`Pressure::level`], read at every band.
+/// Most recently reported pressure level.
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -398,9 +409,10 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (card_over, card_past_budget) = figures().map_or((false, false), |f| (f.used > f.target(), f.used > f.budget));
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
-        summary(p.level, used, budget, refused);
+        summary(p.level, used, budget, refused, summary_refused_interval(refused_total));
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over, card_past_budget }) {
+    let level_change = p.step(Sample { refused, pool_milli, card_over, card_past_budget });
+    if let Some(level) = level_change {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -408,16 +420,20 @@ pub(crate) fn pressure_tick(frame: u64) {
             budget_mb = budget >> 20,
             refused,
             card_over,
-            "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
-             chooses); the nearest keep their detail longest"
+            configured_mip_drop = texture_drop(),
+            adaptive_band_calls = BAND_CALLS.load(Relaxed),
+            "streaming pressure: level {level} of {MOST_PRESSURE}"
         );
     }
+    let current_level = p.level;
     drop(g);
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
-    if let Some(f) = figures() {
-        crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
+    let figs = figures();
+    if let Some(f) = figs {
+        crate::pager::elastic_tick(f.used, texture_heap_room, f.target());
     }
+    emit_refusal_breakdown(frame, current_level, level_change.is_some(), used, budget, figs);
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
@@ -432,13 +448,205 @@ fn texture_heap_room() -> u64 {
 
 /// Frames between two [`summary`] lines (about half a minute at 30).
 const SUMMARY_FRAMES: u64 = 900;
+const REFUSAL_REPORT_MIN_FRAMES: u64 = 150;
+
+struct RefusalTelemetryState {
+    prev_pager: crate::pager::RefusalSnapshot,
+    prev_mips: crate::mips::CompletionSnapshot,
+    prev_no_room: u64,
+    prev_summary_refused: u64,
+    last_report_frame: u64,
+    last_report_at: Option<Instant>,
+}
+
+static REFUSAL_TELEMETRY: Mutex<Option<RefusalTelemetryState>> = Mutex::new(None);
+
+fn should_emit_refusal_report(
+    frame: u64,
+    last_report_frame: u64,
+    level_changed: bool,
+    refused_delta: u64,
+    no_room_delta: u64,
+) -> bool {
+    if level_changed {
+        return true;
+    }
+    if frame.is_multiple_of(SUMMARY_FRAMES) && (refused_delta > 0 || no_room_delta > 0) {
+        return true;
+    }
+    refused_delta > 0 && frame.saturating_sub(last_report_frame) >= REFUSAL_REPORT_MIN_FRAMES
+}
+
+fn emit_refusal_breakdown(
+    frame: u64,
+    level: u32,
+    level_changed: bool,
+    pool_used: u64,
+    pool_budget: u64,
+    figures: Option<Figures>,
+) {
+    let mut guard = REFUSAL_TELEMETRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = guard.get_or_insert_with(|| {
+        let prev_pager = crate::pager::refusal_snapshot(false);
+        RefusalTelemetryState {
+            prev_summary_refused: prev_pager.refused_total,
+            prev_pager,
+            prev_mips: crate::mips::completion_snapshot(false),
+            prev_no_room: crate::mips::compacted()[3],
+            last_report_frame: frame,
+            last_report_at: Some(Instant::now()),
+        }
+    });
+    let pager_peek = crate::pager::refusal_snapshot(false);
+    let no_room_now = crate::mips::compacted()[3];
+    let refused_delta = pager_peek.refused_total.saturating_sub(state.prev_pager.refused_total);
+    let no_room_delta = no_room_now.saturating_sub(state.prev_no_room);
+    if !should_emit_refusal_report(frame, state.last_report_frame, level_changed, refused_delta, no_room_delta) {
+        return;
+    }
+    let pager_now = crate::pager::refusal_snapshot(true);
+    let mips_now = crate::mips::completion_snapshot(true);
+    let dt_ms = state
+        .last_report_at
+        .map_or(0, |t| t.elapsed().as_millis().min(u128::from(u64::MAX)) as u64);
+
+    let budget_map = pager_now.budget_map.saturating_sub(state.prev_pager.budget_map);
+    let budget_small = pager_now.budget_small.saturating_sub(state.prev_pager.budget_small);
+    let budget_overflow = pager_now.budget_overflow.saturating_sub(state.prev_pager.budget_overflow);
+    let room_block = pager_now.room_block.saturating_sub(state.prev_pager.room_block);
+    let room_commit_block = pager_now.room_commit_block.saturating_sub(state.prev_pager.room_commit_block);
+    let room_small_slot = pager_now.room_small_slot.saturating_sub(state.prev_pager.room_small_slot);
+    let room_commit_small = pager_now.room_commit_small.saturating_sub(state.prev_pager.room_commit_small);
+    let rolled_back_maps = pager_now.rolled_back_maps.saturating_sub(state.prev_pager.rolled_back_maps);
+    let kind_budget = pager_now.kind_budget.saturating_sub(state.prev_pager.kind_budget);
+    let kind_cpu_slots = pager_now.kind_cpu_slots.saturating_sub(state.prev_pager.kind_cpu_slots);
+    let kind_gpu_slots = pager_now.kind_gpu_slots.saturating_sub(state.prev_pager.kind_gpu_slots);
+    let spin_streaks = pager_now.spin_streaks.saturating_sub(state.prev_pager.spin_streaks);
+    let spin_waits = pager_now.spin_waits.saturating_sub(state.prev_pager.spin_waits);
+    let spin_wait_us = pager_now.spin_wait_us.saturating_sub(state.prev_pager.spin_wait_us);
+    let req_maps = pager_now.req_maps.saturating_sub(state.prev_pager.req_maps);
+    let req_bytes = pager_now.req_bytes.saturating_sub(state.prev_pager.req_bytes);
+    let req_small_chunks = pager_now.req_small_chunks.saturating_sub(state.prev_pager.req_small_chunks);
+    let req_big_chunks = pager_now.req_big_chunks.saturating_sub(state.prev_pager.req_big_chunks);
+    let req_le_64k = pager_now.req_le_64k.saturating_sub(state.prev_pager.req_le_64k);
+    let req_le_1m = pager_now.req_le_1m.saturating_sub(state.prev_pager.req_le_1m);
+    let req_le_4m = pager_now.req_le_4m.saturating_sub(state.prev_pager.req_le_4m);
+    let req_gt_4m = pager_now.req_gt_4m.saturating_sub(state.prev_pager.req_gt_4m);
+
+    let growth_reserve_ticks = pager_now.growth_counts[crate::pager::GrowthReason::BlockedReserve as usize]
+        .saturating_sub(state.prev_pager.growth_counts[crate::pager::GrowthReason::BlockedReserve as usize]);
+    let growth_ceiling_ticks = pager_now.growth_counts[crate::pager::GrowthReason::BlockedCeiling as usize]
+        .saturating_sub(state.prev_pager.growth_counts[crate::pager::GrowthReason::BlockedCeiling as usize]);
+    let growth_non_budget_ticks = pager_now.growth_counts[crate::pager::GrowthReason::NonBudgetOnly as usize]
+        .saturating_sub(state.prev_pager.growth_counts[crate::pager::GrowthReason::NonBudgetOnly as usize]);
+    let growth_step_ticks = pager_now.growth_counts[crate::pager::GrowthReason::GrewStep as usize]
+        .saturating_sub(state.prev_pager.growth_counts[crate::pager::GrowthReason::GrewStep as usize])
+        + pager_now.growth_counts[crate::pager::GrowthReason::GrewPartial as usize]
+            .saturating_sub(state.prev_pager.growth_counts[crate::pager::GrowthReason::GrewPartial as usize]);
+
+    let mip_complete = mips_now.complete_count.saturating_sub(state.prev_mips.complete_count);
+    let mip_complete_us = mips_now.complete_us.saturating_sub(state.prev_mips.complete_us);
+    let mip_upgrades = mips_now.upgrade_opened.saturating_sub(state.prev_mips.upgrade_opened);
+    let mip_drops = mips_now.drop_opened.saturating_sub(state.prev_mips.drop_opened);
+    let mip_aborted = mips_now.aborted_changes.saturating_sub(state.prev_mips.aborted_changes);
+    let mip_mean_ms = if mip_complete == 0 {
+        0.0
+    } else {
+        (mip_complete_us as f64 / mip_complete as f64) / 1000.0
+    };
+
+    let (card_mb, dxgi_budget_mb, target_mb, headroom_mb) = figures.map_or((0, 0, 0, 0), |f| {
+        let target = f.target();
+        (
+            f.used >> 20,
+            f.system >> 20,
+            target >> 20,
+            target.saturating_sub(f.used) >> 20,
+        )
+    });
+    let growth_reason = crate::pager::GrowthReason::from_raw(pager_now.last_growth_reason).as_str();
+
+    tracing::info!(
+        frame,
+        dt_ms,
+        level,
+        refused_total_delta = pager_now.refused_total.saturating_sub(state.prev_pager.refused_total),
+        refused_budget_delta = pager_now.refused_for_budget.saturating_sub(state.prev_pager.refused_for_budget),
+        budget_map,
+        budget_small,
+        budget_overflow,
+        room_block,
+        room_commit_block,
+        room_small_slot,
+        room_commit_small,
+        rolled_back_maps,
+        kind_budget,
+        kind_cpu_slots,
+        kind_gpu_slots,
+        spin_streaks,
+        spin_waits,
+        spin_wait_ms = spin_wait_us / 1000,
+        req_maps,
+        req_mb = req_bytes >> 20,
+        req_max_kb = pager_now.req_max_bytes >> 10,
+        req_small_chunks,
+        req_big_chunks,
+        req_le_64k,
+        req_le_1m,
+        req_le_4m,
+        req_gt_4m,
+        pool_mb = pool_used >> 20,
+        pool_budget_mb = pool_budget >> 20,
+        next_budget_mb = pager_now.last_next_budget >> 20,
+        ceiling_mb = pager_now.last_ceiling >> 20,
+        growth_reason,
+        growth_step_ticks,
+        growth_reserve_ticks,
+        growth_ceiling_ticks,
+        growth_non_budget_ticks,
+        card_mb,
+        dxgi_budget_mb,
+        target_mb,
+        headroom_mb,
+        reserve_mb = crate::pager::auto::MANAGED_RESERVE >> 20,
+        no_room_delta,
+        mip_complete,
+        mip_mean_ms = format_args!("{mip_mean_ms:.2}"),
+        mip_max_ms = mips_now.complete_max_us / 1000,
+        mip_upgrades,
+        mip_drops,
+        mip_aborted,
+        "streaming refusals breakdown"
+    );
+
+    state.prev_pager = pager_now;
+    state.prev_mips = mips_now;
+    state.prev_no_room = no_room_now;
+    state.last_report_frame = frame;
+    state.last_report_at = Some(Instant::now());
+}
+
+fn summary_refused_interval(refused_total: u64) -> u64 {
+    let mut guard = REFUSAL_TELEMETRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let state = guard.get_or_insert_with(|| RefusalTelemetryState {
+        prev_pager: crate::pager::refusal_snapshot(false),
+        prev_mips: crate::mips::completion_snapshot(false),
+        prev_no_room: crate::mips::compacted()[3],
+        prev_summary_refused: refused_total,
+        last_report_frame: crate::frame::current(),
+        last_report_at: Some(Instant::now()),
+    });
+    let delta = refused_total.saturating_sub(state.prev_summary_refused);
+    state.prev_summary_refused = refused_total;
+    delta
+}
 
 /// The card's memory in one line, in every build: the use against the
 /// budget and target, the streamed textures' heaps and what they hold, the
 /// compaction (`crate::mips` `compact`), the pool and the pressure. The
 /// figures a run on a small card is judged by.
 /// (LarpCity PR #5691.)
-fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
+fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, refused_interval: u64) {
     let mb = |b: u64| b >> 20;
     let Some(f) = figures() else { return };
     let (heaps, taken) = crate::texheap::blocks()
@@ -457,6 +665,9 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pools = %pools,
         free_in_layer_heaps_mb = free,
         card_mb = mb(f.used),
+        peak_card_mb = mb(PEAK_USED.load(Relaxed)),
+        system_budget_mb = mb(f.system),
+        pending_heap_release_mb = mb(crate::heaps::pending_release()),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
         heaps_mb = mb(heaps),
@@ -469,6 +680,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pool_mb = mb(pool),
         pool_budget_mb = mb(pool_budget),
         refused,
+        refused_interval,
         level,
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
@@ -814,5 +1026,15 @@ mod tests {
             run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
         }
         assert!(p.bounces <= MOST_BOUNCES);
+    }
+
+    #[test]
+    fn refusal_report_trigger_respects_transitions_summaries_and_cooldown() {
+        assert!(super::should_emit_refusal_report(10, 10, true, 0, 0));
+        assert!(super::should_emit_refusal_report(900, 800, false, 1, 0));
+        assert!(super::should_emit_refusal_report(900, 800, false, 0, 2));
+        assert!(!super::should_emit_refusal_report(900, 800, false, 0, 0));
+        assert!(!super::should_emit_refusal_report(200, 100, false, 50, 0));
+        assert!(super::should_emit_refusal_report(250, 100, false, 50, 0));
     }
 }

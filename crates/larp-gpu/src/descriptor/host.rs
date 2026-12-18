@@ -73,6 +73,10 @@ pub(crate) struct HostHeap {
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    /// Dimension of a list-owned texture SRV, indexed from dynamic_base.
+    /// Singles are written by their owning list and returned after it ends.
+    /// Never consult the title's (possibly released) resource at return time.
+    single_srv: Box<[std::sync::atomic::AtomicU8]>,
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
@@ -546,6 +550,7 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            single_srv: (0..dynamic).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
             sampler,
             heap_view: Default::default(),
             made_locks: (0..MADE_STRIPES).map(|_| MadeStripe(Mutex::new(()))).collect(),
@@ -1513,7 +1518,21 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
+        // A free shader-visible slot must not retain a texture GPU address.
+        // Clear it before publishing the slot and before State drops its holds.
+        let clear = |offset: usize| {
+            let tag = &self.single_srv[offset];
+            let dimension = tag.load(std::sync::atomic::Ordering::Relaxed);
+            if dimension != 0 {
+                let index = self.dynamic_base + offset as u32;
+                let mut words = [0; 10];
+                words[1] = u32::from(dimension);
+                null_like(&words, self.cpu(index));
+                self.set_shift(index, 0);
+                tag.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+        };
+        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, clear, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
@@ -1603,6 +1622,10 @@ impl HostHeap {
         }
         self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
         let kept = kept.map(|k| k.0);
+        if let Some(tag) = index.checked_sub(self.dynamic_base).and_then(|i| self.single_srv.get(i as usize)) {
+            let dimension = if matches!(kept, Some(Some(_))) { single_srv_dimension(view) } else { 0 };
+            tag.store(dimension, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         self.set_null_why(index, crate::nullviews::last());
         #[cfg(feature = "diagnostics")]
@@ -4249,6 +4272,18 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
+/// A null texture SRV needs only the view dimension. Zero means this slot
+/// has no texture SRV to clear. Do not treat an untyped buffer as a 2D SRV.
+fn single_srv_dimension(view: &View) -> u8 {
+    let dimension = match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
+        View::Shader(_, Some(desc)) if desc[1] != 1 => desc[1],
+        View::Shader(_, None) if is_texture_view(view) => 4,
+        _ => return 0,
+    };
+    if (2..=10).contains(&dimension) { dimension as u8 } else { 4 }
+}
+
 /// Marks the dynamic slots `at..at + n` (from `base` on in `kept`) free
 /// and returns what they kept, for the caller to retire; `given` is told,
 /// under `next`'s lock, how many of them were taken.
@@ -4266,6 +4301,7 @@ fn give_back<T>(
     dynamic: u32,
     at: u32,
     n: u32,
+    mut before_free: impl FnMut(usize),
     given: impl FnOnce(u32),
 ) -> Vec<T> {
     let mut old = Vec::new();
@@ -4278,6 +4314,7 @@ fn give_back<T>(
                 continue;
             }
             count += 1;
+            before_free(at as usize + i);
             let index = (base as usize).saturating_add(at as usize + i);
             if let Some(slot) = kept.get(index)
                 && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -4295,6 +4332,42 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_texture_nulls_keep_dimension_and_skip_buffers_and_uavs() {
+        let mut resource = [0; 14];
+        resource[0] = 3;
+        let mut desc = [0; 16];
+        for dimension in 2..=10 {
+            desc[1] = dimension;
+            let tag = single_srv_dimension(&View::Placed(false, resource, desc));
+            assert_eq!(u32::from(tag), dimension);
+            let mut words = [0; 10];
+            words[1] = u32::from(tag);
+            assert_eq!(null_like_desc(&words).unwrap().ViewDimension.0 as u32, dimension);
+            assert_eq!(single_srv_dimension(&View::Shader(0, Some(words))), tag);
+        }
+        assert_eq!(single_srv_dimension(&View::Placed(true, resource, desc)), 0);
+        resource[0] = 1;
+        assert_eq!(single_srv_dimension(&View::Placed(false, resource, desc)), 0);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn a_dynamic_texture_slot_is_scrubbed_once_before_reuse() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let heap = HostHeap::new(false, 1).expect("view heap");
+        let first = heap.dynamic(2).expect("two dynamic slots");
+        let offset = (first - heap.dynamic_base) as usize;
+        // Simulate a list holding a 2D SRV and another list holding a cube.
+        heap.single_srv[offset].store(4, Relaxed);
+        heap.single_srv[offset + 1].store(9, Relaxed);
+        heap.release(first, 1);
+        assert_eq!(heap.single_srv[offset].load(Relaxed), 0);
+        assert_eq!(heap.single_srv[offset + 1].load(Relaxed), 9);
+        heap.release(first + 1, 1);
+        assert_eq!(heap.single_srv[offset + 1].load(Relaxed), 0);
+    }
 
     #[test]
     #[ignore = "requires a D3D12 device"]
@@ -4815,7 +4888,7 @@ mod tests {
                     next.lock().unwrap().1[0] = true;
                     barrier.wait();
                     let mut count = 0;
-                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |_| {}, |given| count = given));
                     assert_eq!(count, 1);
                     barrier.wait();
                     // The taker looks at the slot before the next round.
@@ -4860,13 +4933,19 @@ mod tests {
         let next = Mutex::new((0u32, vec![true, false, true, true]));
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
-        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        let mut cleared = Vec::new();
+        let old = give_back(&next, &kept, 2, 4, 0, 3, |i| {
+            assert!(next.try_lock().is_err(), "slot must still be exclusive");
+            assert!(kept[i + 2].lock().unwrap().is_some(), "resource still held");
+            cleared.push(i);
+        }, |given| count = given);
+        assert_eq!(cleared, [0, 2]);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
         assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
-        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |i| assert_eq!(i, 3), |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
-        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| unreachable!(), |_| panic!("nothing to give back"));
         assert!(old.is_empty());
     }
 }

@@ -72,6 +72,56 @@ const DRAWN_FILE: &str = "drawn-pipelines.txt";
 const DRAWN_CAP: usize = 6000;
 /// Sessions an entry of the drawn list stays without being drawn again.
 const DRAWN_AGE: u32 = 10;
+// Keep the recent set intact. Limit the extra PSOs even on a long-running
+// cache, and never exceed the original total retention limit.
+const EXTENDED_AGE: u32 = 30;
+const EXTRA_OLDER: usize = 192;
+const EXTRA_QUAD: usize = 512;
+
+// The normal path retains only observed stalls beyond the recent draw list.
+// A recurring material may go unused for many launches. Store exact keys,
+// never driver blobs or title-specific hashes in the executable.
+const SLOW_FILE: &str = "slow-graphics-pipelines.txt";
+const SLOW_LIMIT: usize = 128;
+
+fn keep_slow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_PSO_PREWARM"))
+}
+
+/// Explicit 1 requests the wider experimental policy. Unset keeps only
+/// slow keys in addition to the normal history, 0 disables both extensions.
+fn wide_prewarm() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_PSO_PREWARM").is_some_and(|v| v == "1"))
+}
+
+// Replay the same three lists for both arms of a benchmark. The real
+// history must neither advance nor get rewritten from the snapshot.
+struct Replay {
+    drawn: String,
+    quads: String,
+    dispatched: String,
+    slow: String,
+}
+
+fn replay() -> Option<&'static Replay> {
+    static HISTORY: OnceLock<Option<Replay>> = OnceLock::new();
+    HISTORY.get_or_init(|| {
+        let dir = std::env::var_os("LARP_PSO_REPLAY_DIR").filter(|v| !v.is_empty())?;
+        let read = |name: &str| std::fs::read_to_string(Path::new(&dir).join(name));
+        match (read(DRAWN_FILE), read(QUADS_FILE), read(DISPATCHED_FILE)) {
+            (Ok(drawn), Ok(quads), Ok(dispatched)) => {
+                tracing::info!(?dir, "pipelines: replaying read-only PSO history");
+                Some(Replay { drawn, quads, dispatched, slow: read(SLOW_FILE).unwrap_or_default() })
+            }
+            _ => {
+                tracing::warn!(?dir, "pipelines: incomplete PSO replay, using normal history");
+                None
+            }
+        }
+    }).as_ref()
+}
 /// The keys of the compute pipelines a dispatch asked for, a line each
 /// ([`note_dispatched`]): a `drawn` hold makes those first
 /// (`make::hold_drawn`). Appended to, never aged or capped: the title's
@@ -175,9 +225,46 @@ struct Noted {
     fresh_drawn: Vec<String>,
     dispatched: HashSet<String>,
     fresh_dispatched: Vec<String>,
+    slow: Vec<String>,
 }
 
 static NOTED: Mutex<Option<Noted>> = Mutex::new(None);
+
+/// Only after a completed graphics wait. The cache writer does all I/O.
+pub(super) fn note_slow(key: &str) {
+    if !keep_slow() || super::blobs::dir().is_none() || replay().is_some() {
+        return;
+    }
+    let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = &mut noted.get_or_insert_with(Noted::default).slow;
+    if !pending.iter().any(|k| k == key) {
+        if pending.len() == SLOW_LIMIT {
+            pending.remove(0);
+        }
+        pending.push(key.to_owned());
+    }
+}
+
+/// Newest first. Concurrent waiters for one PSO get only one slot.
+fn slow_keys<'a>(old: &'a str, fresh: &'a [String]) -> Vec<&'a str> {
+    let mut seen = HashSet::new();
+    fresh.iter().rev().map(String::as_str).chain(old.lines())
+        .filter(|k| k.len() == 32 && k.bytes().all(|b| b.is_ascii_hexdigit()) && seen.insert(*k))
+        .take(SLOW_LIMIT)
+        .collect()
+}
+
+fn save_slow(dir: &Path, fresh: &[String]) -> std::io::Result<()> {
+    let path = dir.join(SLOW_FILE);
+    let old = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let tmp = dir.join(format!("{SLOW_FILE}.new"));
+    std::fs::write(&tmp, slow_keys(&old, fresh).join("\n") + "\n")?;
+    std::fs::rename(tmp, path)
+}
 
 /// The title created the pipeline with `key`, described by `record`, of
 /// `shaders`: put aside for the next save, with the containers of its
@@ -201,7 +288,7 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
 
 /// A draw asked for the quad mask variant of the pipeline with `key`.
 pub(crate) fn note_quad(key: &str) {
-    if super::blobs::dir().is_none() {
+    if super::blobs::dir().is_none() || replay().is_some() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -214,7 +301,7 @@ pub(crate) fn note_quad(key: &str) {
 /// A draw asked for the graphics pipeline with `key` (its first ask in
 /// this run, `make::ready`).
 pub(crate) fn note_drawn(key: &str) {
-    if super::blobs::dir().is_none() {
+    if super::blobs::dir().is_none() || replay().is_some() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -227,7 +314,7 @@ pub(crate) fn note_drawn(key: &str) {
 /// A dispatch asked for the compute pipeline with `key` (its first ask in
 /// this run, `make::ready`).
 pub(crate) fn note_dispatched(key: &str) {
-    if super::blobs::dir().is_none() {
+    if super::blobs::dir().is_none() || replay().is_some() {
         return;
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
@@ -245,6 +332,7 @@ pub(crate) fn waiting() -> bool {
             || !n.fresh_quads.is_empty()
             || !n.fresh_drawn.is_empty()
             || !n.fresh_dispatched.is_empty()
+            || !n.slow.is_empty()
     })
 }
 
@@ -294,7 +382,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
     let dir = super::blobs::dir()?;
     // Held over the writes: one save at a time.
     let mut disk = DISK.lock().unwrap_or_else(|e| e.into_inner());
-    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_dispatched) = {
+    let (fresh, fresh_shaders, fresh_quads, fresh_drawn, fresh_dispatched, slow) = {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
@@ -303,8 +391,13 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
             std::mem::take(&mut noted.fresh_dispatched),
+            std::mem::take(&mut noted.slow),
         )
     };
+    // Optional hints must never block saving the actual pipelines.
+    if !slow.is_empty() && let Err(error) = save_slow(dir, &slow) {
+        tracing::warn!(%error, "pipelines: could not persist slow graphics keys");
+    }
     if fresh.is_empty()
         && fresh_shaders.is_empty()
         && fresh_quads.is_empty()
@@ -485,24 +578,96 @@ impl<'a> ListedShaders<'a> {
 /// The keys of the pipelines a draw of some run asked a quad mask variant
 /// of.
 pub(crate) fn quads() -> HashSet<String> {
-    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(QUADS_FILE)).unwrap_or_default();
+    let listed = quad_history();
     listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect()
+}
+
+fn quad_history() -> String {
+    if let Some(h) = replay() {
+        return h.quads.clone();
+    }
+    super::blobs::dir().and_then(|d| std::fs::read_to_string(d.join(QUADS_FILE)).ok()).unwrap_or_default()
 }
 
 /// The keys of the compute pipelines a dispatch of some run asked for
 /// ([`DISPATCHED_FILE`]).
 pub(crate) fn dispatched() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let listed = std::fs::read_to_string(dir.join(DISPATCHED_FILE)).unwrap_or_default();
+    let listed = replay().map(|h| h.dispatched.clone())
+        .unwrap_or_else(|| std::fs::read_to_string(dir.join(DISPATCHED_FILE)).unwrap_or_default());
     listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
 }
 
-/// The keys of the graphics pipelines a draw of an earlier run asked for
-/// and the list keeps ([`drawn_kept`]), and this session's number.
+static EXTRA_KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+
+pub(super) fn predicted(key: &str) -> bool {
+    EXTRA_KEYS.get().is_some_and(|extra| extra.contains(key))
+}
+
+/// The graphics keys to keep, including optional predictions, and this
+/// session's number. Only actual draws are fed back into the history.
 pub(crate) fn drawn() -> (HashSet<String>, u32) {
     let (kept, session) = drawn_kept();
-    (kept.iter().map(|(key, _)| key.clone()).collect(), *session)
+    let mut keys: HashSet<_> = kept.iter().map(|(key, _)| key.clone()).collect();
+    if keep_slow() {
+        let text = replay().map(|h| h.slow.clone()).unwrap_or_else(|| {
+            super::blobs::dir().and_then(|d| std::fs::read_to_string(d.join(SLOW_FILE)).ok()).unwrap_or_default()
+        });
+        let before = keys.len();
+        let hints = slow_keys(&text, &[]);
+        for key in &hints {
+            if keys.len() >= DRAWN_CAP {
+                break;
+            }
+            if !keys.contains(*key) {
+                keys.insert((*key).to_owned());
+            }
+        }
+        tracing::info!(observed = hints.len(), extra = keys.len() - before, "pipelines: slow graphics history");
+    }
+    if wide_prewarm() {
+        let before = keys.len();
+        extend_quad_history(&mut keys, &quad_history(), EXTRA_QUAD, DRAWN_CAP);
+        let recent = kept.partition_point(|(_, n)| session.saturating_sub(*n) <= DRAWN_AGE);
+        tracing::info!(older = kept.len() - recent,
+            quad_related = keys.len() - before, total = keys.len(), "pipelines: bounded PSO prewarm");
+    }
+    if super::make::pso_trace() {
+        let mut extra = keys.clone();
+        for (key, _) in kept.iter().take_while(|(_, n)| session.saturating_sub(*n) <= DRAWN_AGE) {
+            extra.remove(key);
+        }
+        let _ = EXTRA_KEYS.set(extra);
+    }
+    (keys, *session)
+}
+
+// A quad history line is a base pipeline actually used for a masked draw.
+// Prefer its base (a blocking draw) over the optional mask variant. Only
+// existing, listed pipelines can match these keys. Do not synthesize PSOs
+// or mark these predictions as drawn in a later session.
+fn extend_quad_history(keys: &mut HashSet<String>, text: &str, extra: usize, cap: usize) {
+    let limit = keys.len().saturating_add(extra).min(cap);
+    for mask in [false, true] {
+        for base in text.lines().rev() {
+            if keys.len() >= limit {
+                return;
+            }
+            if base.len() == 32 && base.bytes().all(|c| c.is_ascii_hexdigit()) {
+                keys.insert(if mask { super::make::quad_key(base) } else { base.to_owned() });
+            }
+        }
+    }
+}
+
+fn retained_draws(text: &str, extended: bool) -> (Vec<(String, u32)>, u32) {
+    let age = if extended { EXTENDED_AGE } else { DRAWN_AGE };
+    let (mut entries, session) = drawn_list(text, DRAWN_CAP, age);
+    if extended {
+        let recent = entries.partition_point(|(_, n)| session.saturating_sub(*n) <= DRAWN_AGE);
+        entries.truncate(recent + EXTRA_OLDER);
+    }
+    (entries, session)
 }
 
 /// The drawn list as this run reads it once ([`drawn_list`] of
@@ -511,10 +676,10 @@ pub(crate) fn drawn() -> (HashSet<String>, u32) {
 fn drawn_kept() -> &'static (Vec<(String, u32)>, u32) {
     static KEPT: OnceLock<(Vec<(String, u32)>, u32)> = OnceLock::new();
     KEPT.get_or_init(|| {
-        let text = super::blobs::dir()
-            .and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok())
-            .unwrap_or_default();
-        drawn_list(&text, DRAWN_CAP, DRAWN_AGE)
+        let text = replay().map(|h| h.drawn.clone()).unwrap_or_else(|| {
+            super::blobs::dir().and_then(|dir| std::fs::read_to_string(dir.join(DRAWN_FILE)).ok()).unwrap_or_default()
+        });
+        retained_draws(&text, wide_prewarm())
     })
 }
 
@@ -703,6 +868,100 @@ mod tests {
 
     fn keys(list: &[(String, u32)]) -> Vec<&str> {
         list.iter().map(|(key, _)| key.as_str()).collect()
+    }
+
+    #[test]
+    fn slow_history_keeps_latest_distinct_valid_keys_only() {
+        let values: Vec<_> = (0..SLOW_LIMIT + 2).map(|i| format!("{i:032x}")).collect();
+        let old = format!("bad\n{}\n{}\n", "g".repeat(32), values.join("\n"));
+        let fresh = vec![values[0].clone(), values[SLOW_LIMIT].clone(), values[0].clone()];
+        let selected = slow_keys(&old, &fresh);
+        assert_eq!(selected.len(), SLOW_LIMIT);
+        assert_eq!(selected[..3], [values[0].as_str(), values[SLOW_LIMIT].as_str(), values[1].as_str()]);
+        assert!(!selected.contains(&values[SLOW_LIMIT + 1].as_str()));
+        assert_eq!(slow_keys(&selected.join("\n"), &[]), selected);
+    }
+
+    #[test]
+    fn slow_history_replaces_existing_file_and_preserves_other_keys() -> std::io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("larp-slow-pso-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let file = dir.join(SLOW_FILE);
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        let c = "c".repeat(32);
+        save_slow(&dir, &[a.clone(), b.clone()])?;
+        assert_eq!(std::fs::read_to_string(&file)?, format!("{b}\n{a}\n"));
+        save_slow(&dir, &[a.clone(), c.clone()])?;
+        assert_eq!(std::fs::read_to_string(&file)?, format!("{c}\n{a}\n{b}\n"));
+        std::fs::remove_file(file)?;
+        std::fs::remove_dir(dir)
+    }
+
+    #[test]
+    fn prewarm_preserves_recent_draws_and_bounds_old_ones_without_refreshing_them() {
+        let history = "now 40\nrecent 31\nexpired 30\nedge 11\ntoo_old 10\n";
+        let (normal, session) = retained_draws(history, false);
+        assert_eq!(session, 41);
+        assert_eq!(keys(&normal), ["now", "recent"]);
+        let (wide, _) = retained_draws(history, true);
+        assert_eq!(keys(&wide), ["now", "recent", "expired", "edge"]);
+        assert_eq!(wide[3].1, 11);
+        let mut full = String::from(history);
+        for i in 0..EXTRA_OLDER + 50 {
+            full.push_str(&format!("old{i} 25\n"));
+        }
+        let (wide, _) = retained_draws(&full, true);
+        assert!(wide.starts_with(&normal));
+        assert_eq!(wide.len(), normal.len() + EXTRA_OLDER);
+    }
+
+    #[test]
+    fn prewarm_prioritizes_real_bases_and_respects_both_caps() {
+        let a = "abcdef0123456789abcdef0123456789";
+        let b = "fedcba9876543210fedcba9876543210";
+        let text = format!("{a}\n{b}\n{b}\npartial\n{}\n", "x".repeat(32));
+        let original = HashSet::from([String::from("recent")]);
+        let mut selected = original.clone();
+        extend_quad_history(&mut selected, &text, 1, 10);
+        assert!(selected.contains(b));
+        assert_eq!(selected.len(), 2);
+        extend_quad_history(&mut selected, &text, 8, 3);
+        assert_eq!(selected.len(), 3);
+        assert!(selected.contains(a));
+        assert!(selected.is_superset(&original));
+        extend_quad_history(&mut selected, &text, 8, 8);
+        assert_eq!(selected.len(), 5);
+        assert!(selected.contains(&super::super::make::quad_key(b)));
+        assert!(selected.contains(&super::super::make::quad_key(a)));
+    }
+
+    /// Trace a wait from play.log to the next launch's retained graphics
+    /// pipelines. Multiple render states can use the same shader pair.
+    #[test]
+    #[ignore = "requires a local pipeline cache and shader hashes from a wait"]
+    fn trace_drawn_pipelines() {
+        let dir = std::path::PathBuf::from(std::env::var_os("LARP_LIST_BENCH_DIR").expect("pipeline cache directory"));
+        let names = std::env::var("LARP_DUMP_PROGRAMS").expect("comma-separated shader hashes").to_ascii_lowercase();
+        let hashes: Vec<_> = names.split(',').map(str::trim).collect();
+        assert!(hashes.iter().all(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+        let bytes = std::fs::read(dir.join(FILE)).unwrap();
+        let (records, valid) = parse(&bytes);
+        assert_eq!(valid, bytes.len() as u64, "partial pipeline list");
+        let history = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
+        let (kept, session) = drawn_list(&history, DRAWN_CAP, DRAWN_AGE);
+        let mut found = HashSet::new();
+        for record in records {
+            if !hashes.iter().all(|hash| record.shaders.iter().any(|(_, name)| name == hash)) {
+                continue;
+            }
+            let key = record.key();
+            if found.insert(key.clone()) {
+                let last = kept.iter().find(|(k, _)| k == &key).map(|(_, last)| *last);
+                println!("key={key} next_session={session} retained_from={last:?} stages={:?}", record.shaders);
+            }
+        }
+        assert!(!found.is_empty(), "no creation matched all requested stages");
     }
 
     #[test]

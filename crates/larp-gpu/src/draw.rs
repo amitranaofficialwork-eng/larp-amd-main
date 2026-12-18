@@ -457,9 +457,10 @@ pub(crate) struct State {
     /// for nothing.
     kept_on: u64,
     kept: crate::host::FastSet<usize>,
-    /// The host textures behind the set targets and depth, as one number ([`hosts_key`]):
-    /// whether the host views made of them still stand.
-    targets_hosts: u64,
+    /// Exact allocations used to build the current OM descriptors. Aligned with
+    /// `targets` (typed null slots have no allocation). Handed to the list at draw.
+    target_copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    depth_copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
     /// What the bound depth view needs of its texture ([`depth_state`]):
     /// `DEPTH_WRITE` or `DEPTH_READ`.
     depth_state: u32,
@@ -2951,15 +2952,25 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
-/// The host textures behind these views, as one number (never 0): a view whose resource
-/// gets another host texture gives another number.
-fn hosts_key(targets: &[crate::descriptor::RtvRecord], depth: Option<&crate::descriptor::RtvRecord>) -> u64 {
-    use windows::core::Interface;
-    targets
-        .iter()
-        .chain(depth)
-        .fold(1u64, |key, view| key.rotate_left(17) ^ crate::resource::host_resource(view.resource).map_or(0, |texture| texture.as_raw() as u64))
-        | 1 << 63
+/// A descriptor can be identical after the title reuses an object address.
+/// Compare the live allocations, in slot order, without creating any on a cache check.
+fn same_target_copies<T>(
+    bound: &[std::sync::Arc<T>],
+    depth: Option<&std::sync::Arc<T>>,
+    views: &[crate::descriptor::RtvRecord],
+    depth_view: Option<&crate::descriptor::RtvRecord>,
+    lookup: impl Fn(This) -> Option<std::sync::Arc<T>>,
+) -> bool {
+    let same = |copy: &std::sync::Arc<T>, view: &crate::descriptor::RtvRecord| {
+        lookup(view.resource).is_some_and(|current| std::sync::Arc::ptr_eq(copy, &current))
+    };
+    bound.len() == views.len()
+        && bound.iter().zip(views).all(|(copy, view)| same(copy, view))
+        && match (depth, depth_view) {
+            (None, None) => true,
+            (Some(copy), Some(view)) => same(copy, view),
+            _ => false,
+        }
 }
 
 impl State {
@@ -2988,7 +2999,8 @@ impl State {
             targets_key,
             kept_on,
             kept,
-            targets_hosts,
+            target_copies,
+            depth_copy,
             depth_state,
             targets_noted,
             topology,
@@ -3067,7 +3079,8 @@ impl State {
         *targets_key = 0;
         *kept_on = 0;
         kept.clear();
-        *targets_hosts = 0;
+        target_copies.clear();
+        *depth_copy = None;
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
@@ -3470,31 +3483,18 @@ impl State {
         // and no pass of ours left the list with targets of its own. (After vodka a6ec222,
         // which compares the views alone.)
         let same = self.targets_set
+            && !self.pending_replay
             && !list.pass_state_is_left()
             && depth_view == self.depth_view
             && handles.len() == self.target_views.len()
             && handles.iter().zip(&self.target_views).all(|(&h, set)| crate::descriptor::rtv_record(h).as_ref() == Some(set))
-            && self.targets_hosts == hosts_key(&self.target_views, self.depth_view.as_ref());
-        let next_depth = crate::descriptor::dsv_record(depth);
-        let mut same = self.targets_set
-            && next_depth == self.depth_view
-            && self.targets.len() == self.target_views.len()
-            && (self.depth_view.is_none() || self.depth != 0);
-        if same {
-            let mut idx = 0usize;
-            for &h in handles {
-                match crate::descriptor::rtv_record(h) {
-                    Some(record) if self.target_views.get(idx) == Some(&record) => idx += 1,
-                    _ => {
-                        same = false;
-                        break;
-                    }
-                }
-            }
-            if idx != self.target_views.len() {
-                same = false;
-            }
-        }
+            && same_target_copies(
+                &self.target_copies,
+                self.depth_copy.as_ref(),
+                &self.target_views,
+                self.depth_view.as_ref(),
+                crate::resource::host_copy_made,
+            );
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -3512,7 +3512,7 @@ impl State {
                 ),
             }
         }
-        self.depth_view = next_depth;
+        self.depth_view = depth_view;
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
@@ -3533,12 +3533,14 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        self.target_copies.clear();
+        self.depth_copy = None;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         let collect_rr = crate::rr::gbuffer::active();
         let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
         for record in &self.target_views {
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let Some(copy) = crate::resource::host_copy(record.resource) else {
                 if collect_rr {
                     gb_slots.push((0, 0));
                 }
@@ -3563,22 +3565,25 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(&copy.texture), record.desc().as_ref()));
+            self.target_copies.push(copy);
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let mut gb_depth_fmt = 0u32;
         let dsv = self.depth_view.and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let copy = crate::resource::host_copy(record.resource)?;
+            let texture = &copy.texture;
             self.depth = record.resource as usize;
             let dd = record.depth_desc();
             gb_depth_fmt = dd.as_ref().map_or(0, |d| d.Format.0 as u32);
             self.depth_state = depth_state(texture, dd.as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, dd.as_ref()))
+            let view = host.dsv(texture, dd.as_ref());
+            self.depth_copy = Some(copy);
+            Some(view)
         });
-        self.targets_hosts = hosts_key(&self.target_views, self.depth_view.as_ref());
         if collect_rr {
             crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
         }
@@ -4050,11 +4055,12 @@ impl State {
             }
             return;
         }
-        for &t in &self.targets {
-            crate::list::uses(list, t as This, RENDER_TARGET);
+        debug_assert_eq!(self.targets.len(), self.target_copies.len());
+        for (&t, copy) in self.targets.iter().zip(&self.target_copies) {
+            list.uses(t as This, copy, RENDER_TARGET);
         }
-        if self.depth != 0 {
-            crate::list::uses(list, self.depth as This, depth_state);
+        if let Some(copy) = &self.depth_copy {
+            list.uses(self.depth as This, copy, depth_state);
         }
         self.targets_noted = Some((list.uses_key(), depth_state));
         #[cfg(feature = "diagnostics")]
@@ -5495,6 +5501,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        order_after(list, &p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -8614,6 +8621,9 @@ impl State {
                 )
             }
         }
+        if kind == DISPATCH {
+            order_after(list, &p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -8626,6 +8636,17 @@ impl State {
             inc_drawn();
         }
         true
+    }
+}
+
+/// After a dispatch of `p`: the wait of the layer's own its program has, if
+/// any (`crate::barriers::Wait::after_dispatch`: the window cull's).
+fn order_after(list: &HostList, p: &HostPipeline) {
+    let Some(stage) = p.stages.first() else { return };
+    if let Some(wait) = crate::barriers::Wait::after_dispatch(&stage.shader.hash) {
+        crate::barriers::wait(list, wait);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("window cull: dispatched; its writes ordered before later work"));
     }
 }
 
@@ -9657,6 +9678,41 @@ mod tests {
         assert!(f32_array_eq(&[0.0, 1.0], &[0.0, 1.0]));
         assert!(!f32_array_eq(&[0.0, 1.0], &[-0.0, 1.0]));
         assert!(f32_array_eq(&[f32::NAN, 1.0], &[f32::NAN, 1.0]));
+    }
+
+    #[test]
+    fn target_reuse_requires_the_same_live_color_and_depth_allocations() {
+        use std::sync::Arc;
+        let mut slot = [0u64; 16];
+        let handle = slot.as_mut_ptr() as u64;
+        // Opaque title addresses only. The simulated host allocation can change
+        // independently of these bytes, including when its contents look equal.
+        let objects = [1u64, 2, 3];
+        let addresses = objects.each_ref().map(|p| std::ptr::from_ref(p).cast());
+        let views = [0, 1].map(|i| {
+            crate::descriptor::create_rtv(std::ptr::null(), addresses[i], std::ptr::null(), handle);
+            crate::descriptor::rtv_record(handle).unwrap()
+        });
+        crate::descriptor::create_dsv(std::ptr::null(), addresses[2], std::ptr::null(), handle);
+        let depth = crate::descriptor::dsv_record(handle).unwrap();
+        let copies = [Arc::new(1), Arc::new(2), Arc::new(3)];
+        let lookup = |addr| addresses.iter().position(|&a| a == addr).map(|i| copies[i].clone());
+        let colors = &copies[..2];
+        let d = Some(&copies[2]);
+        assert!(same_target_copies(colors, d, &views, Some(&depth), lookup));
+        assert!(same_target_copies(colors, None, &views, None, lookup));
+        assert!(!same_target_copies(colors, None, &views, Some(&depth), lookup));
+        assert!(!same_target_copies(colors, d, &views, None, lookup));
+        assert!(!same_target_copies(colors, d, &[views[1], views[0]], Some(&depth), lookup));
+        assert!(!same_target_copies(&colors[..1], d, &views, Some(&depth), lookup));
+        for replaced in addresses {
+            assert!(!same_target_copies(colors, d, &views, Some(&depth), |addr| {
+                lookup(addr).map(|copy| if addr == replaced { Arc::new(*copy) } else { copy })
+            }));
+            assert!(!same_target_copies(colors, d, &views, Some(&depth), |addr| {
+                lookup(addr).filter(|_| addr != replaced)
+            }));
+        }
     }
 
     #[test]

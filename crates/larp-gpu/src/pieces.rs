@@ -116,6 +116,9 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+mod pending;
+
+use crate::ride::{Metric, PiecesTimer};
 use crate::shadow::Shadow;
 
 /// A large buffer's bytes, and a slot of the address range.
@@ -294,9 +297,7 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
+    pending: pending::Pending<ID3D12Resource>,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -307,15 +308,42 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
+/// Lock-free mirrors of published copies and the earliest
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+/// Signalled when a drain or a cancelled reservation frees upload room.
 static DRAINED: Condvar = Condvar::new();
 
-fn state() -> std::sync::MutexGuard<'static, Option<State>> {
+type StateLock = std::sync::MutexGuard<'static, Option<State>>;
+
+fn lock_state() -> StateLock {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Fields drop in declaration order. Stop timing before unlocking, including
+// on early returns. Never include acquisition or a condvar sleep in a hold.
+struct StateGuard {
+    _timer: PiecesTimer,
+    lock: StateLock,
+}
+
+impl std::ops::Deref for StateGuard {
+    type Target = Option<State>;
+    fn deref(&self) -> &Self::Target {
+        &self.lock
+    }
+}
+
+impl std::ops::DerefMut for StateGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.lock
+    }
+}
+
+fn state(metric: Metric) -> StateGuard {
+    let lock = lock_state();
+    StateGuard { _timer: PiecesTimer::start(metric), lock }
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -376,7 +404,10 @@ impl State {
                         }
                         // Views staged there answer no more.
                         let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                        {
+                            let _invalidate = PiecesTimer::start(Metric::PiecesInvalidateNs);
+                            crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                        }
                         // Lists not yet run that still hold the host copy
                         // keep the buffer; drop outside `STATE`.
                         dropped.push(SettledDrop::Buffer(b));
@@ -403,6 +434,7 @@ impl State {
     /// A buffer of `slots` slots, `size` bytes, its host copy over its
     /// slots' addresses; `large` with all its units free.
     fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
+        let _buffer = PiecesTimer::start(Metric::PiecesNewBufferNs);
         if self.taken.is_empty() {
             self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
         }
@@ -453,6 +485,7 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
+            let _invalidate = PiecesTimer::start(Metric::PiecesInvalidateNs);
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -495,18 +528,21 @@ impl State {
         };
         let offset = u64::from(first) * UNIT;
         let b = self.buffers.get_mut(&slot)?;
-        let span = match &b.sparse {
-            Some(sparse) => match sparse.span(offset, len) {
-                Some(span) => Some(span),
-                None => {
-                    if let Some(free) = b.free.as_mut() {
-                        give(free, first, n);
-                    }
-                    add(NO_BUFFER, 1);
-                    return None;
+        let span = if let Some(sparse) = &b.sparse {
+            let span = {
+                let _span = PiecesTimer::start(Metric::PiecesSparseSpanNs);
+                sparse.span(offset, len)
+            };
+            if span.is_none() {
+                if let Some(free) = b.free.as_mut() {
+                    give(free, first, n);
                 }
-            },
-            None => None,
+                add(NO_BUFFER, 1);
+                return None;
+            }
+            span
+        } else {
+            None
         };
         Some((slot, offset, span))
     }
@@ -517,7 +553,10 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
-        crate::descriptor::stage::left(address, address + p.len.max(1));
+        {
+            let _invalidate = PiecesTimer::start(Metric::PiecesInvalidateNs);
+            crate::descriptor::stage::left(address, address + p.len.max(1));
+        }
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
                 there.retain(|&a| a != address);
@@ -610,14 +649,17 @@ fn make_upload(want: Want) -> Option<Made> {
 /// let go after the lock).
 fn upload(len: u64) -> Option<Cut> {
     let want = {
-        let mut g = state();
-        match g.get_or_insert_with(State::default).cut(len, None) {
+        // Reserve and cut under one acquisition on the common path.
+        let mut g = wait_for_room(len);
+        let s = g.get_or_insert_with(State::default);
+        s.pending.reserve(len);
+        match s.cut(len, None) {
             Ok((cut, _)) => return Some(cut),
             Err(want) => want,
         }
     };
     let made = make_upload(want)?;
-    let mut g = state();
+    let mut g = state(Metric::PiecesHoldUploadNs);
     let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
     drop(g);
     drop(spare);
@@ -672,7 +714,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
+        if let Some(s) = state(Metric::PiecesHoldReleaseNs).as_mut()
             && let Some(old) = s.by_object.get(&object).copied()
         {
             s.release(old);
@@ -687,7 +729,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
     let (address, id) = {
-        let mut g = state();
+        let mut g = state(Metric::PiecesHoldMakeNs);
         let s = g.get_or_insert_with(State::default);
         settled_drop = s.settle();
         // The same object made again with no end between: its piece is
@@ -696,9 +738,12 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             s.release(old);
             add(REMADE, 1);
         }
+        // Only diagnostics consume this overlap scan. Fills and releases
+        // still need the complete by_system index in every build.
+        #[cfg(feature = "diagnostics")]
         let meeting = s.meeting(system, system + len.max(1));
-        let over = !meeting.is_empty();
-        if over {
+        #[cfg(feature = "diagnostics")]
+        if !meeting.is_empty() {
             add(OVER_LIVE, 1);
             let twice: usize = meeting
                 .iter()
@@ -707,7 +752,6 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 .max()
                 .unwrap_or(0);
             add(OVER_BYTES, twice as u64);
-            #[cfg(feature = "diagnostics")]
             for old in &meeting {
                 if let Some(p) = s.pieces.get(old) {
                     made_over(*old, p, s.next_id, object, vtable, system, len, bind);
@@ -761,7 +805,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
-    let mut g = state();
+    let mut g = state(Metric::PiecesHoldReleaseNs);
     if let Some(s) = g.as_mut() {
         s.release(address);
     }
@@ -775,7 +819,7 @@ pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
+    let mut g = state(Metric::PiecesHoldReleaseNs);
     let Some(s) = g.as_mut() else { return };
     match s.by_object.get(&object).copied() {
         Some(address) => {
@@ -794,12 +838,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        cancel_upload(state(Metric::PiecesHoldUploadNs), len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -807,15 +850,15 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
-    let mut g = state();
+    let mut g = state(Metric::PiecesHoldPublishNs);
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        cancel_upload(g, len as u64);
         return;
     };
     let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    s.pending.publish(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
@@ -826,30 +869,36 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     HAS_COPIES.store(true, Ordering::Release);
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+/// Keep the lock through reservation so two producers cannot both claim
+/// the same headroom. Preserve the one-second soft limit.
+fn wait_for_room(len: u64) -> StateGuard {
+    let mut g = lock_state();
+    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.pending.busy(len));
     if busy(&g) {
         add(WAITS, 1);
+        if crate::ride::pieces_profiling() {
+            crate::ride::add(Metric::PiecesRoomWaits, 1);
+        }
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while busy(&g) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
+                if crate::ride::pieces_profiling() {
+                    crate::ride::add(Metric::PiecesRoomTimeouts, 1);
+                }
                 break;
             }
             g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    StateGuard { _timer: PiecesTimer::start(Metric::PiecesHoldUploadNs), lock: g }
 }
 
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+fn cancel_upload(mut g: StateGuard, len: u64) {
+    g.as_mut().expect("a reserved upload has state").pending.cancel(len);
+    drop(g);
+    DRAINED.notify_all();
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -860,20 +909,23 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     {
         return Vec::new();
     }
-    let mut g = state();
+    let mut clock = crate::ride::transfers().then(std::time::Instant::now);
+    let lock = lock_state();
+    crate::ride::lap(&mut clock, crate::ride::Metric::PiecesTakeLockUs);
+    let mut g = StateGuard { _timer: PiecesTimer::start(Metric::PiecesHoldTakeNs), lock };
     let Some(s) = g.as_mut() else { return Vec::new() };
     let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
+    crate::ride::lap(&mut clock, crate::ride::Metric::PiecesTakeSettleUs);
+    let copies = s.pending.drain();
     HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
     drop(g);
+    if !copies.is_empty() {
+        DRAINED.notify_all();
+    }
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
-    if had != 0 {
-        DRAINED.notify_all();
-    }
+    crate::ride::lap(&mut clock, crate::ride::Metric::PiecesTakeReapUs);
     copies
 }
 
@@ -885,7 +937,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         return;
     }
     let found: Vec<(u64, u64, usize, usize, u64)> = {
-        let mut g = state();
+        let mut g = state(Metric::PiecesHoldFillNs);
         let Some(s) = g.as_mut() else { return };
         let (a, b) = (system, system + len);
         let meeting = s.meeting(a, b);
@@ -920,7 +972,7 @@ pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
+    let mut g = state(Metric::PiecesHoldReleaseNs);
     let Some(s) = g.as_mut() else { return };
     for address in s.meeting(system, system + len.max(1)) {
         s.release(address);
@@ -940,7 +992,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     #[cfg(feature = "diagnostics")]
     {
         ANSWERED.note(std::panic::Location::caller(), 1);
-        if let Some(s) = state().as_mut()
+        if let Some(s) = state(Metric::PiecesHoldAccessNs).as_mut()
             && let Some(address) = s.at(address).map(|(a, _)| *a)
             && let Some(p) = s.pieces.get_mut(&address)
         {
@@ -968,7 +1020,7 @@ pub fn system(address: u64) -> Option<u64> {
     if !holds(address, 1) {
         return None;
     }
-    let g = state();
+    let g = state(Metric::PiecesHoldAccessNs);
     let (a, p) = g.as_ref()?.at(address)?;
     Some(p.system as u64 + (address - a))
 }
@@ -1001,7 +1053,7 @@ pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
     if !holds(at, len) {
         return at;
     }
-    let g = state();
+    let g = state(Metric::PiecesHoldAccessNs);
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return at;
@@ -1020,7 +1072,7 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
     if !holds(at, len) {
         return Some(at);
     }
-    let g = state();
+    let g = state(Metric::PiecesHoldAccessNs);
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
         return Some(at);
@@ -1037,7 +1089,7 @@ pub(crate) fn readable_unwritten(at: u64, len: u64, reader: Reader) -> Option<u6
 /// Counted by asker, kind and bind.
 #[track_caller]
 pub(crate) fn gpu_written(address: u64, len: u64) {
-    let mut g = state();
+    let mut g = state(Metric::PiecesHoldAccessNs);
     let Some(s) = g.as_mut() else { return };
     let Some(a) = s.at(address).map(|(a, _)| *a) else {
         add(WRITES_NO_PIECE, 1);
@@ -1106,7 +1158,7 @@ pub(crate) fn ours(at: usize, len: usize, kind: Ours) {
     if RANGE[1].load(Relaxed) == 0 || !crate::pager::in_arena(at, len.max(1)) {
         return;
     }
-    let meets = state().as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
+    let meets = state(Metric::PiecesHoldAccessNs).as_ref().is_some_and(|s| !s.meeting(at, at + len.max(1)).is_empty());
     if meets {
         add(OURS + kind as usize, 1);
     }
@@ -1121,7 +1173,7 @@ pub fn alias_source(object: usize, size: u64) -> Option<u64> {
     if RANGE[1].load(Relaxed) == 0 {
         return None;
     }
-    let g = state();
+    let g = state(Metric::PiecesHoldAccessNs);
     let s = g.as_ref()?;
     let Some(&address) = s.by_object.get(&object) else {
         add(ALIAS_NO_PIECE, 1);
@@ -1141,7 +1193,7 @@ pub(crate) fn header(header: u64, vb: u64) {
     if !holds(vb, 1) {
         return;
     }
-    let g = state();
+    let g = state(Metric::PiecesHoldAccessNs);
     let Some(s) = g.as_ref() else { return };
     let same = match (s.at(header), s.at(vb)) {
         (Some((a, _)), Some((b, _))) => a == b,
@@ -1159,6 +1211,7 @@ mod at {
     pub(super) const MADE_BYTES: usize = 3;
     #[cfg(feature = "diagnostics")]
     pub(super) const MADE_US: usize = 4;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_LIVE: usize = 5;
     pub(super) const REFUSED: usize = 6;
     pub(super) const NO_SLOT: usize = 7;
@@ -1195,6 +1248,7 @@ mod at {
     pub(super) const UPLOADED: usize = 48;
     pub(super) const UPLOADED_BYTES: usize = 49;
     pub(super) const REMADE: usize = 50;
+    #[cfg(feature = "diagnostics")]
     pub(super) const OVER_BYTES: usize = 51;
     pub(super) const ENDED: usize = 52;
     pub(super) const ENDED_NO_PIECE: usize = 53;
@@ -1386,14 +1440,14 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
+    let (live, live_bytes, large, own, resting, waiting) = state(Metric::PiecesHoldAccessNs).as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            s.pending.bytes(),
         )
     });
     tracing::debug!(
@@ -1440,7 +1494,7 @@ pub(crate) fn report(frames: f64) {
     // What the live pieces would hold with memory in steps of each size:
     // the steps any piece lies on (the pieces are in address order).
     const STEPS: [u64; 4] = [64 << 10, 256 << 10, 1 << 20, 4 << 20];
-    let on_steps: [u64; 4] = state().as_ref().map_or([0; 4], |s| {
+    let on_steps: [u64; 4] = state(Metric::PiecesHoldAccessNs).as_ref().map_or([0; 4], |s| {
         let mut held = [0u64; 4];
         let mut next = [0u64; 4];
         for (&address, p) in &s.pieces {

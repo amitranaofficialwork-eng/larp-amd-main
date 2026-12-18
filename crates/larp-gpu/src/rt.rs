@@ -4344,11 +4344,12 @@ fn give_sizes(
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             copied = true;
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
-            copied = true;
         }
     }
     if copied {
-        // Preserve the ordering after GPU copies into title memory.
+        // Preserve the ordering after GPU copies into title memory (`post.resource` is in
+        // COPY_SOURCE and `copy.buffer` is COPY_DEST/COMMON, so a resource-specific UAV barrier
+        // on them would be an invalid D3D12 state).
         // SAFETY: an open list.
         unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
     }

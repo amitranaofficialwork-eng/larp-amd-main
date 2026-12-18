@@ -1118,6 +1118,9 @@ struct Resource {
 /// lists that name it).
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    /// Joins a DRED allocation name to a clear marker even if the title or
+    /// host address was recycled. Zero for layer-owned and handle textures.
+    pub(crate) title_copy_id: u64,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
     /// has it (`crate::barriers`; applied as each list is submitted,
@@ -1568,11 +1571,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         r.host.refused.store(true, Relaxed);
         return None;
     };
+    let title_copy_id = COPIES_MADE.fetch_add(1, Relaxed) + 1;
     // Over the name `host_texture` gave it: the title's object, and the
     // name the title gave that, for a report of a fault on the card.
     crate::host::name(&texture, || {
         format!(
-            "title texture {this:p} {}x{} f{} flags {:#x}{}",
+            "title texture {this:p} {}x{} f{} flags {:#x} copy={title_copy_id}{}",
             r.desc.width,
             r.desc.height,
             r.desc.format,
@@ -1601,7 +1605,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         add(N::AliveBytes, host.bytes);
         host.casts = casts;
     }
-    COPIES_MADE.fetch_add(1, Relaxed);
+    host.title_copy_id = title_copy_id;
     let host = std::sync::Arc::new(host);
     // A texture of the title's events: filled whole from title memory
     // now (what its last event left there), ahead of the next
@@ -1882,6 +1886,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
+            title_copy_id: 0,
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
             shape: shape_of(&texture, &desc),
             texture,

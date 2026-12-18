@@ -698,6 +698,36 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_shape_and_hosted(title: [u32; 14]) -> (Arc<Shape>, Arc<Hosted>) {
+        let layout = larp_formats::texture::Layout::new(&larp_formats::texture::Desc {
+            dimension: larp_formats::texture::Dimension::Tex2d,
+            width: 256,
+            height: 256,
+            depth: 1,
+            mips: 1,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: larp_formats::texture::Swizzle::LINEAR,
+        })
+        .expect("valid test layout");
+        let len = layout.size;
+        let shape = Arc::new(Shape {
+            base: 0,
+            held: 0,
+            levels: 1,
+            size: len as usize,
+            runs: vec![(0, len)],
+            len,
+            desc: title,
+            footprints: OnceLock::new(),
+            layout,
+        });
+        let hosted = Arc::new(Hosted::described(Default::default(), title, MIP_HANDLE));
+        (shape, hosted)
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
@@ -716,6 +746,21 @@ impl Hosted {
     /// (LarpCity PR #5691: heap compaction.)
     pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
         let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+        // Mark both sides before publication. DRED retains the resource name
+        // after release, when its private allocation data is no longer available.
+        if crate::host::names_on() {
+            static MOVE: AtomicU64 = AtomicU64::new(1);
+            let id = MOVE.fetch_add(1, Relaxed);
+            let frame = crate::frame::current();
+            let label = |side: &str| format!(
+                "compact {id} {side} frame {frame} {}x{} f{} levels {}",
+                self.desc.Width, self.desc.Height, self.desc.Format.0, self.desc.MipLevels
+            );
+            if let Some(old) = self.made() {
+                crate::host::name(old, || label("source"));
+            }
+            crate::host::name(&texture, || label("destination"));
+        }
         ALIVE[0].fetch_add(1, Relaxed);
         ALIVE[1].fetch_add(bytes, Relaxed);
         let sized = &ALIVE_BY[size_class(bytes)];

@@ -1,0 +1,242 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -1045,7 +1045,9 @@ fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
+         // 1. Merge entries with identical sync masks when neither uses
+         //    `NO_ACCESS` and the combined access pair still satisfies
+         //    `Global::global_takes()`.
+-        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
++        // The coverage pass must still see the entire merged set, including
++        // entries it already dropped. Keep short batches on the stack.
++        let mut merged = smallvec::SmallVec::<[Global; 8]>::with_capacity(kept.len());
+         for &g in kept.iter() {
+             if has_split(g) {
+                 merged.push(g);
+@@ -1160,7 +1162,9 @@ impl Read {
+             self.kept.push(FULL);
+             return;
+         }
+-        let mut out: Vec<Global> = Vec::with_capacity(self.kept.len());
++        // The output prefix never extends beyond the current input. Reuse
++        // the thread-local allocation and preserve first-match order.
++        let mut write = 0;
+         let merge_access = |a: u32, b: u32| -> Option<u32> {
+             if a == b {
+                 return Some(a);
+@@ -1173,9 +1177,10 @@ impl Read {
+             }
+             Some(a | b)
+         };
+-        for g in self.kept.drain(..) {
++        for read in 0..self.kept.len() {
++            let g = self.kept[read];
+             let mut merged = false;
+-            for existing in &mut out {
++            for existing in &mut self.kept[..write] {
+                 if existing.sync == g.sync
+                     && let (Some(a0), Some(a1)) =
+                         (merge_access(existing.access[0], g.access[0]), merge_access(existing.access[1], g.access[1]))
+@@ -1186,10 +1191,11 @@ impl Read {
+                 }
+             }
+             if !merged {
+-                out.push(g);
++                self.kept[write] = g;
++                write += 1;
+             }
+         }
+-        self.kept = out;
++        self.kept.truncate(write);
+     }
+ 
+     /// One texture entry of a group, as a barrier on the texture's host
+@@ -2458,6 +2519,25 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn coalesce_reuses_storage_and_keeps_first_match_order() {
++        let a = Global { sync: [SYNC_COMPUTE_SHADING; 2], access: [ACCESS_SHADER_RESOURCE; 2] };
++        let b = Global { sync: [SYNC_ALL_SHADING; 2], ..a };
++        let c = Global { access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON], ..a };
++        let none = Global { access: [ACCESS_NO_ACCESS; 2], ..a };
++        let mut read = Read::default();
++        read.kept.reserve(64);
++        let capacity = read.kept.capacity();
++        read.kept.extend([a, b, a, none, c, b, none]);
++        read.coalesce();
++        let merged = Global { access: [ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS, ACCESS_COMMON], ..a };
++        assert_eq!(read.kept, [merged, b, none]);
++        assert_eq!(read.kept.capacity(), capacity);
++        read.kept.extend([FULL, a]);
++        read.coalesce();
++        assert_eq!(read.kept, [FULL]);
++    }
++
+     #[test]
+     fn dedup_globals_merges_same_sync_and_prunes_subsumed_safely() {
+         // Ported from OceanDrive 58d4718b8b.
+diff --git a/crates/larp-gpu/src/host/sendprep.rs b/crates/larp-gpu/src/host/sendprep.rs
+--- a/crates/larp-gpu/src/host/sendprep.rs
++++ b/crates/larp-gpu/src/host/sendprep.rs
+@@ -178,7 +178,10 @@ struct Summary {
+ /// to the card is counted among the writes: copies that meet the flights'
+ /// writes, and the bytes other copies' flights write under a refresh (a
+ /// refresh followed by card copies closes them as that copy's writes).
+-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
++fn summary<'a>(
++    hosts: impl Iterator<Item = &'a super::HostList>,
++    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
++) -> Summary {
+     use super::Step;
+     let mut s = Summary::default();
+     for h in hosts {
+@@ -294,7 +297,7 @@ fn rest_reason(p: &Prefix, rest: &[Summary]) -> Option<usize> {
+ }
+ 
+ /// The groups of a call: title-list boundaries `[0, .., n]`, and per title
+-/// list its host lists' count.
++/// list its host lists' count (report mode only).
+ struct Plan {
+     bounds: Vec<usize>,
+     hosts: Vec<usize>,
+@@ -333,24 +336,30 @@ fn quick_weight(lists: &[This], threshold: u64) -> u64 {
+ /// Plans the cuts of `lists` (the call's lists that run at once).
+ #[cfg(test)]
+ fn plan(lists: &[This]) -> Plan {
+-    plan_with(lists, min_weight())
++    plan_with(lists, min_weight(), false)
+ }
+ 
+-fn plan_with(lists: &[This], threshold: u64) -> Plan {
++fn plan_with(lists: &[This], threshold: u64, report: bool) -> Plan {
+     let n = lists.len();
+     let mut seen = super::FastSet::<This>::default();
+     if lists.iter().copied().filter(|list| !list.is_null()).any(|list| !seen.insert(list)) {
+         add(CUT_TWICE, 1);
+         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
+     }
+-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
++    let mut counts = if report { Vec::with_capacity(n) } else { Vec::new() };
+     let (written, by_copy) = {
+         let line = super::line();
+         (line.written.clone(), line.by_copy.clone())
+     };
+-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
++    let sums: Vec<Summary> = lists.iter().map(|&list| {
++        // Walk each recording once, in execution order. Only the dry-run
++        // reporter needs to translate title boundaries into host indices.
++        let mut count = 0;
++        let hosts = crate::list::host_lists_of(list).inspect(|_| count += 1);
+         let mut summary = summary(hosts, Some((&written, &by_copy)));
++        if report {
++            counts.push(count);
++        }
+         // Keep setup syncs in the first group because they order the whole
+         // submission behind earlier work on the other queue.
+         summary.run |= crate::list::has_setup_sync(list);
+@@ -372,9 +381,9 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
+         add(SMALL, 1);
+         return vec![0, n];
+     }
+-    let targets: Vec<u64> = (1..groups).map(|k| total >> (groups - k)).collect();
+-    let mut bounds = vec![0];
+-    let mut t = 0;
++    let mut targets = (1..groups).map(|k| total >> (groups - k)).peekable();
++    let mut bounds = Vec::with_capacity(groups + 1);
++    bounds.push(0);
+     let mut weight = 0u64;
+     let mut prefix = Prefix::default();
+     // Cuts only advance. Once no tail can write title memory, rest_reason
+@@ -384,10 +393,8 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
+     let mut tries = 0;
+     for j in 1..n {
+         weight += sums[j - 1].weight;
+-        if t >= targets.len() {
+-            break;
+-        }
+-        if weight < targets[t] {
++        let Some(&target) = targets.peek() else { break };
++        if weight < target {
+             continue;
+         }
+         prefix.take(&sums[covered..j], j <= last_writer);
+@@ -395,9 +402,7 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
+         match rest_reason(&prefix, &sums[j..]) {
+             None => {
+                 bounds.push(j);
+-                while t < targets.len() && weight >= targets[t] {
+-                    t += 1;
+-                }
++                while targets.next_if(|&target| weight >= target).is_some() {}
+             }
+             Some(why) => {
+                 add(why, 1);
+@@ -410,7 +415,7 @@ fn cut_bounds_with(sums: &[Summary], groups: usize, threshold: u64) -> Vec<usize
+             }
+         }
+     }
+-    add(MISSED, (targets.len() - t) as u64);
++    add(MISSED, targets.len() as u64);
+     bounds.push(n);
+     bounds
+ }
+@@ -466,7 +471,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool
+     }
+     let planning = Instant::now();
+     let mut submitted = Some(host.submitted.lock().unwrap_or_else(|e| e.into_inner()));
+-    let plan = plan_with(lists, threshold);
++    let plan = plan_with(lists, threshold, m == REPORT);
+     add(PLAN_US, planning.elapsed().as_micros() as u64);
+     let groups = plan.bounds.len() - 1;
+     if groups == 1 {
+@@ -733,6 +738,25 @@ mod tests {
+         assert_eq!(cut_bounds(&lists, 2), [0, 2, 3]);
+     }
+ 
++    #[test]
++    fn crossing_multiple_targets_at_one_boundary_does_not_duplicate_a_cut() {
++        let sums = [200, 20, 36].map(|weight| Summary { weight, ..Summary::default() });
++        assert_eq!(cut_bounds_with(&sums, 3, 256), [0, 1, 3]);
++        assert_eq!(cut_bounds_with(&sums, 2, 256), [0, 1, 3]);
++    }
++
++    #[test]
++    fn empty_recordings_have_no_weight_and_only_report_mode_keeps_counts() {
++        let lists = [std::ptr::null(); 3];
++        assert_eq!(quick_weight(&lists, 1), 0);
++        let live = plan_with(&lists, 1, false);
++        let report = plan_with(&lists, 1, true);
++        assert_eq!(live.bounds, [0, 3]);
++        assert_eq!(live.bounds, report.bounds);
++        assert_eq!(live.hosts.capacity(), 0);
++        assert_eq!(report.hosts, [0, 0, 0]);
++    }
++
+     #[test]
+     fn duplicate_title_lists_keep_their_single_submission() {
+         // The duplicate guard returns before the title lists are inspected.
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -212,14 +212,12 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+ /// earlier parts (cut at its value writes and waits), then its current
+ /// one. For a submission that runs them at once, which takes only lists
+ /// without waits.
+-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+-    if this.is_null() {
+-        return Vec::new();
+-    }
++pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+     // SAFETY: the title passes one of our lists, closed: nothing records
+-    // into it.
+-    let list = unsafe { &*this.cast::<List>() };
+-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
++    // into it. Consume the iterator before detaching the recording.
++    let list = unsafe { this.cast::<List>().as_ref() };
++    let earlier = list.map_or(&[][..], |l| l.earlier.as_slice());
++    earlier.iter().map(|p| &p.host).chain(list.and_then(|l| l.host.as_ref()))
+ }
+ 
+ /// Whether submission of this title list orders the whole batch behind

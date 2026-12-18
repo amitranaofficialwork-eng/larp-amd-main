@@ -1,11 +1,11 @@
 //! GPU detiling of addressable, non-XOR streamed block-compressed mips.
 
 use larp_formats::texture::{Dimension, Layout, Swizzle};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use windows::core::s;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::s;
 
 use crate::hostmem::Pool;
 
@@ -167,20 +167,65 @@ pub(crate) fn enabled() -> bool {
 }
 
 /// The source upload and scratch output must live until the mip send finishes.
-#[derive(Clone)]
+/// A reservation has a single writer. Keep this move-only so two queued
+/// operations cannot write the same scratch range in a dispatch batch.
 pub(crate) struct Prepared {
     pub raw: ID3D12Resource,
     pub raw_at: u64,
     pub output: ID3D12Resource,
     output_at: u64,
+    pub output_bytes: u64,
     _scratch: Arc<Scratch<ID3D12Resource>>,
     pub footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     params: [u32; 24],
 }
 
-impl Prepared {
-    pub(crate) fn scratch_hold(&self) -> impl Send + 'static {
-        self._scratch.clone()
+/// Only the pool's two arenas can back a prepared output. One strong
+/// reference per arena pins both its allocation and the buffer it owns.
+#[derive(Default)]
+pub(crate) struct Holds {
+    arenas: smallvec::SmallVec<[Arc<Scratch<ID3D12Resource>>; SCRATCH_ARENAS]>,
+}
+
+impl Holds {
+    pub(crate) fn keep(&mut self, prepared: &Prepared) {
+        if !self
+            .arenas
+            .iter()
+            .any(|a| Arc::ptr_eq(a, &prepared._scratch))
+        {
+            self.arenas.push(prepared._scratch.clone());
+        }
+    }
+
+    pub(crate) fn arena_count(&self) -> usize {
+        self.arenas.len()
+    }
+
+    /// # Safety
+    /// These are the arenas pinned for this open direct list. All of them
+    /// must be in `before` and remain held until the list retires.
+    pub(crate) unsafe fn transition(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        before: D3D12_RESOURCE_STATES,
+        after: D3D12_RESOURCE_STATES,
+    ) {
+        let barriers: smallvec::SmallVec<[D3D12_RESOURCE_BARRIER; SCRATCH_ARENAS]> = self
+            .arenas
+            .iter()
+            .map(|a| crate::host::transition(&a.buffer, before, after))
+            .collect();
+        if !barriers.is_empty() {
+            // SAFETY: the barriers borrow the pinned arenas for this call.
+            unsafe { list.ResourceBarrier(&barriers) };
+        }
+    }
+
+    pub(crate) fn retire(self) {
+        for arena in self.arenas {
+            crate::host::retire(arena);
+        }
     }
 }
 
@@ -194,14 +239,26 @@ pub(crate) fn prepare(
     mut footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     output_bytes: u64,
 ) -> Option<Prepared> {
-    if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize {
+    if !enabled() || !supports(layout, mip) || pass().is_none() || source.len() > u32::MAX as usize
+    {
         return None;
     }
     let host = crate::host::host()?;
     let params = parameters(layout, mip, footprint.Footprint.RowPitch)?;
-    let (output, output_at, scratch) =
-        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))?;
-    let (raw, raw_at, data) = crate::texevents::upload_memory(source.len() as u64)?;
+    let Some((output, output_at, scratch)) =
+        output_buffer(output_bytes, |size| host.uav_buffer(Pool::Streamed, size))
+    else {
+        if crate::ride::transfers() {
+            crate::ride::add(crate::ride::Metric::MipDetileScratchMisses, 1);
+        }
+        return None;
+    };
+    let Some((raw, raw_at, data)) = crate::texevents::upload_memory(source.len() as u64) else {
+        if crate::ride::transfers() {
+            crate::ride::add(crate::ride::Metric::MipDetileUploadMisses, 1);
+        }
+        return None;
+    };
     // SAFETY: upload_memory maps at least source.len() writable bytes at data.
     unsafe { std::ptr::copy_nonoverlapping(source.as_ptr(), data, source.len()) };
     footprint.Offset = output_at;
@@ -210,6 +267,7 @@ pub(crate) fn prepare(
         raw_at,
         output,
         output_at,
+        output_bytes,
         _scratch: scratch,
         footprint,
         params,
@@ -245,47 +303,90 @@ fn parameters(layout: &Layout, mip: u32, row_pitch: u32) -> Option<[u32; 24]> {
     Some(params)
 }
 
-/// Records one dispatch and leaves its output ready for CopyTextureRegion.
-/// prepare() established the pipeline and valid resource sizes first.
-///
-/// # Safety
-///
-/// The caller must provide an open graphics command list and keep `prepared`'s
-/// resources alive until the GPU finishes executing the submission.
-// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-pub(crate) unsafe fn record(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
-    let Some(pass) = pass() else { return };
-    // SAFETY: the caller owns an open list and live resources.
-    unsafe { record_with(pass, list, prepared) };
+/// Runtime experiment only. Does not affect shader or pipeline identities.
+pub(crate) fn batch_enabled() -> bool {
+    static BATCH: OnceLock<bool> = OnceLock::new();
+    *BATCH.get_or_init(|| std::env::var_os("LARP_BATCH_DETILE").is_some_and(|v| v == "1"))
 }
 
-// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-unsafe fn record_with(pass: &Pass, list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
-    // SAFETY: the list is open, the resources live through the submission, and
-    // prepare established row, source, and output bounds.
-    unsafe {
-        list.ResourceBarrier(&[crate::host::transition(
-            &prepared.output,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        )]);
-        list.SetComputeRootSignature(&pass.root);
-        list.SetPipelineState(&pass.pipeline);
-        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
-        list.SetComputeRootShaderResourceView(
-            1,
-            prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
-        );
-        list.SetComputeRootUnorderedAccessView(
-            2,
-            prepared.output.GetGPUVirtualAddress() + prepared.output_at,
-        );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
-        list.ResourceBarrier(&[crate::host::transition(
-            &prepared.output,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE,
-        )]);
+/// One per open mip list. Only copies and barriers are interleaved with
+/// detiling, so the PSO and compute root signature stay bound across waves.
+pub(crate) struct Recorder<'a> {
+    list: &'a ID3D12GraphicsCommandList,
+    dispatches: u64,
+}
+
+impl<'a> Recorder<'a> {
+    pub(crate) fn new(list: &'a ID3D12GraphicsCommandList) -> Self {
+        Self {
+            list,
+            dispatches: 0,
+        }
+    }
+
+    pub(crate) fn dispatches(&self) -> u64 {
+        self.dispatches
+    }
+
+    /// # Safety
+    /// Keep the list open, its compute bindings exclusive to this recorder,
+    /// and the prepared buffers alive through GPU completion.
+    pub(crate) unsafe fn record(&mut self, prepared: &Prepared) {
+        let Some(pass) = pass() else { return };
+        // SAFETY: prepare checked the pass and the caller owns this list.
+        unsafe { self.record_with(pass, prepared) };
+    }
+
+    unsafe fn record_with(&mut self, pass: &Pass, prepared: &Prepared) {
+        let list = self.list;
+        // SAFETY: the list is open, the resources live through the submission, and
+        // prepare established row, source, and output bounds.
+        unsafe {
+            list.ResourceBarrier(&[crate::host::transition(
+                &prepared.output,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            self.dispatch(pass, prepared);
+            list.ResourceBarrier(&[crate::host::transition(
+                &prepared.output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+    }
+
+    /// # Safety
+    /// As for record. Visit each resolved reservation exactly once, with
+    /// every output in UAV state. Raw inputs are immutable uploads. The
+    /// pool appends disjoint ranges and cannot rewind while any are held,
+    /// so these dispatches have no interdependent UAV accesses.
+    pub(crate) unsafe fn dispatch_batched(&mut self, prepared: &Prepared) {
+        // SAFETY: prepare succeeded only with this process-wide pass.
+        unsafe { self.dispatch(pass().expect("prepared detile pass"), prepared) };
+    }
+
+    unsafe fn dispatch(&mut self, pass: &Pass, prepared: &Prepared) {
+        let list = self.list;
+        // SAFETY: the caller establishes UAV state and keeps the upload,
+        // scratch range, compute bindings and list live.
+        unsafe {
+            if self.dispatches == 0 {
+                list.SetComputeRootSignature(&pass.root);
+                list.SetPipelineState(&pass.pipeline);
+            }
+            list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(
+                1,
+                prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
+            );
+            list.SetComputeRootUnorderedAccessView(
+                2,
+                prepared.output.GetGPUVirtualAddress() + prepared.output_at,
+            );
+            list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+            self.dispatches += 1;
+        }
     }
 }
 
@@ -339,10 +440,15 @@ mod tests {
     #[test]
     fn scratch_allocation_is_unlocked_and_failure_allows_retry() {
         let pool = Mutex::new(ScratchPool::<u64>::new());
-        assert!(output_buffer_in(&pool, 512, |_| {
-            assert!(output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none());
-            None
-        }).is_none());
+        assert!(
+            output_buffer_in(&pool, 512, |_| {
+                assert!(
+                    output_buffer_in(&pool, 512, |_| panic!("concurrent allocation")).is_none()
+                );
+                None
+            })
+            .is_none()
+        );
         assert!(output_buffer_in(&pool, 512, Some).is_some());
     }
 
@@ -460,26 +566,41 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn gpu_matches_cpu_detile_byte_for_byte() {
-        use windows::core::Interface;
+        check_detile(true);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device, no debug layer required"]
+    fn gpu_detile_readback_without_debug_layer() {
+        check_detile(false);
+    }
+
+    fn check_detile(debug_layer: bool) {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
             DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC,
         };
-        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
 
         // SAFETY: the device, queue, buffers and list live until the fence completes.
         unsafe {
-            let mut debug = None;
-            D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
-            let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
-            debug.EnableDebugLayer();
+            if debug_layer {
+                let mut debug = None;
+                D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
+                let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
+                debug.EnableDebugLayer();
+            }
             let mut device = None;
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
             let device: ID3D12Device = device.expect("D3D12 device");
-            let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
-            messages.ClearStoredMessages();
+            let messages: Option<ID3D12InfoQueue> =
+                debug_layer.then(|| device.cast().expect("debug messages"));
+            if let Some(messages) = &messages {
+                messages.ClearStoredMessages();
+            }
             let pass = make_pass_for(&device).expect("detile shader");
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -564,6 +685,7 @@ mod tests {
                 }
             }
 
+            let pool = Mutex::new(ScratchPool::new());
             for (width, height, bpe, swizzle, format) in [
                 (512, 512, 8, Swizzle::SW_256B_S, DXGI_FORMAT_BC1_UNORM),
                 (512, 512, 16, Swizzle::SW_256B_D, DXGI_FORMAT_BC3_UNORM),
@@ -615,7 +737,7 @@ mod tests {
                 let raw = buffer(
                     &device,
                     D3D12_HEAP_TYPE_UPLOAD,
-                    layout.size,
+                    2 * layout.size,
                     D3D12_RESOURCE_FLAG_NONE,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                 );
@@ -628,9 +750,11 @@ mod tests {
                         D3D12_RESOURCE_STATE_COMMON,
                     ))
                 };
-                let _dummy = output_buffer(512, make_output).expect("scratch reservation");
+                let _dummy =
+                    output_buffer_in(&pool, 512, make_output).expect("scratch reservation");
                 let (output, output_at, scratch) =
-                    output_buffer(output_bytes as u64, make_output).expect("scratch output");
+                    output_buffer_in(&pool, output_bytes as u64, make_output)
+                        .expect("scratch output");
                 assert_ne!(output_at, 0, "test a nonzero scratch offset");
                 assert!(Arc::ptr_eq(&_dummy.2, &scratch));
                 let readback = buffer(
@@ -650,13 +774,21 @@ mod tests {
                 }
                 let mut ptr = std::ptr::null_mut();
                 raw.Map(0, None, Some(&mut ptr)).expect("map upload");
-                std::ptr::copy_nonoverlapping(tiled.as_ptr(), ptr.cast::<u8>(), tiled.len());
+                // First dispatch reads zeros. The second must rebind the input
+                // address while keeping the same pipeline and root signature.
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, tiled.len());
+                std::ptr::copy_nonoverlapping(
+                    tiled.as_ptr(),
+                    ptr.cast::<u8>().add(tiled.len()),
+                    tiled.len(),
+                );
                 raw.Unmap(0, None);
                 let prepared = Prepared {
                     raw,
                     raw_at: 0,
                     output,
                     output_at,
+                    output_bytes: output_bytes as u64,
                     _scratch: scratch,
                     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: output_at,
@@ -673,19 +805,99 @@ mod tests {
                 let texture_location = copy_location(&texture, None);
                 let output_location = copy_location(&prepared.output, Some(prepared.footprint));
                 let readback_location = copy_location(&readback, Some(footprint));
-                record_with(&pass, &list, &prepared);
-                list.CopyTextureRegion(&texture_location, 0, 0, 0, &output_location, None);
-                list.ResourceBarrier(&[crate::host::transition(
-                    &prepared.output,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
-                list.ResourceBarrier(&[crate::host::transition(
-                    &texture,
+                let mut recorder = Recorder::new(&list);
+                let mut holds = Holds::default();
+                let mut prepared = prepared;
+                let rest = D3D12_RESOURCE_STATE_COPY_SOURCE
+                    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                let source = crate::host::mip_state::source(rest);
+                for offset in [0, layout.size] {
+                    prepared.raw_at = offset;
+                    holds.keep(&prepared);
+                    recorder.record_with(&pass, &prepared);
+                    if offset != 0 {
+                        list.ResourceBarrier(&[crate::host::transition(
+                            &texture,
+                            source,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        )]);
+                    }
+                    list.CopyTextureRegion(&texture_location, 0, 0, 0, &output_location, None);
+                    list.ResourceBarrier(&[
+                        crate::host::transition(
+                            &prepared.output,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        ),
+                        crate::host::transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, source),
+                    ]);
+                }
+                assert_eq!(recorder.dispatches(), 2);
+                assert_eq!(holds.arenas.len(), 1);
+                // Exercise a retained mip copied from an already readable texture.
+                let retained = resource(
+                    &device,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    &texture_desc,
                     D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                );
+                let retained_location = copy_location(&retained, None);
+                list.CopyTextureRegion(&retained_location, 0, 0, 0, &texture_location, None);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &retained,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    source,
                 )]);
-                list.CopyTextureRegion(&readback_location, 0, 0, 0, &texture_location, None);
+                list.CopyTextureRegion(&readback_location, 0, 0, 0, &retained_location, None);
+
+                // Repeat the same workload with two disjoint writes sharing
+                // an arena and a third on another arena. Read *every* range
+                // after all writes, so clobbering an earlier one is visible.
+                let batch_pool = Mutex::new(ScratchPool::new());
+                let size = output_bytes as u64;
+                let reserve = |bytes| output_buffer_in(&batch_pool, bytes, make_output).unwrap();
+                let prefix = reserve(512);
+                let mut jobs = Vec::new();
+                let mut batch = Holds::default();
+                let mut tail = None;
+                for raw_at in [layout.size, 0, layout.size] {
+                    if jobs.len() == 2 {
+                        tail = Some(reserve(SCRATCH_BYTES - 512 - 2 * size.next_multiple_of(512)));
+                    }
+                    let (output, at, scratch) = reserve(size);
+                    let job = Prepared {
+                        raw: prepared.raw.clone(),
+                        raw_at,
+                        output,
+                        output_at: at,
+                        output_bytes: size,
+                        _scratch: scratch,
+                        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, ..footprint },
+                        params: prepared.params,
+                    };
+                    batch.keep(&job);
+                    jobs.push(job);
+                }
+                assert_eq!(batch.arena_count(), 2);
+                drop((prefix, tail));
+                let batch_readback = buffer(
+                    &device,
+                    D3D12_HEAP_TYPE_READBACK,
+                    3 * size,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                batch.transition(&list, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                for job in &jobs {
+                    recorder.dispatch(&pass, job);
+                }
+                batch.transition(&list, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                for (i, job) in jobs.iter().enumerate() {
+                    list.CopyBufferRegion(&batch_readback, i as u64 * size, &job.output, job.footprint.Offset, size);
+                }
+                batch.transition(&list, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                assert_eq!(recorder.dispatches(), 5);
                 list.Close().expect("close");
                 queue.ExecuteCommandLists(&[Some(list.cast().expect("command list"))]);
                 let fence: ID3D12Fence =
@@ -712,6 +924,17 @@ mod tests {
                     );
                 }
                 readback.Unmap(0, None);
+                batch_readback.Map(0, None, Some(&mut ptr)).expect("map batched readback");
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 3 * output_bytes);
+                let zeros = vec![0u8; row_bytes];
+                for (i, output) in bytes.chunks_exact(output_bytes).enumerate() {
+                    for (y, row) in output.chunks_exact(row_pitch).enumerate() {
+                        let reference = if i == 1 { &zeros[..] } else { &expected[y * row_bytes..][..row_bytes] };
+                        assert_eq!(&row[..row_bytes], reference, "batch {i} {format:?} row {y}");
+                    }
+                }
+                batch_readback.Unmap(0, None);
+                let Some(messages) = &messages else { continue };
                 let mut errors = Vec::new();
                 for i in 0..messages.GetNumStoredMessages() {
                     let mut size = 0;

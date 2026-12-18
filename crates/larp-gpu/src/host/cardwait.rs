@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +33,32 @@ fn bound() -> Option<Duration> {
     (seconds != 0).then(|| Duration::from_secs(seconds))
 }
 
+fn signalled(result: WAIT_EVENT, timeout: u32) -> Result<bool, WAIT_EVENT> {
+    match result {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT if timeout != INFINITE => Ok(false),
+        other => Err(other),
+    }
+}
+
+/// A failed wait must never authorize retirement, even with the watchdog off.
+pub(super) fn wait_event(event: HANDLE, timeout: u32, what: &str) -> bool {
+    // SAFETY: the caller owns this event for the duration of the wait.
+    signalled(unsafe { WaitForSingleObject(event, timeout) }, timeout)
+        .unwrap_or_else(|err| super::fail(format_args!("card wait for {what} failed ({:#x})", err.0)))
+}
+
+#[test]
+fn only_a_signalled_event_completes_a_wait() {
+    use windows::Win32::Foundation::WAIT_FAILED;
+    for timeout in [1000, INFINITE] {
+        assert_eq!(signalled(WAIT_OBJECT_0, timeout), Ok(true));
+        assert_eq!(signalled(WAIT_FAILED, timeout), Err(WAIT_FAILED));
+    }
+    assert_eq!(signalled(WAIT_TIMEOUT, 1000), Ok(false));
+    assert_eq!(signalled(WAIT_TIMEOUT, INFINITE), Err(WAIT_TIMEOUT));
+}
+
 /// Waits in one-second slices so removal and a stuck GPU are recognized
 /// before the title's own watchdog times out.
 pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
@@ -46,20 +72,12 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         } else {
             INFINITE
         };
-        // SAFETY: the caller owns this event for the duration of the wait.
-        let result = unsafe { WaitForSingleObject(event, slice) };
-        if result == WAIT_OBJECT_0 {
+        if wait_event(event, slice, what) {
             let elapsed = start.elapsed();
             if elapsed >= Duration::from_secs(1) {
                 tracing::warn!(what, ms = elapsed.as_millis() as u64, "card wait ended");
             }
             return;
-        }
-        if result != WAIT_TIMEOUT {
-            super::fail(format_args!(
-                "card wait for {what} failed ({:#x})",
-                result.0
-            ));
         }
         // SAFETY: a plain query on the live device.
         if let Some(host) = super::host()

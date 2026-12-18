@@ -91,7 +91,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{self, Relaxed}};
 use std::sync::{Condvar, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -138,7 +138,7 @@ static OWN_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 /// The title's own category budgets and the pool budget in force, for [`auto`]'s moves.
 static CATEGORY_OWN: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
-static LOWERED: AtomicU64 = AtomicU64::new(0);
+static MANAGED_CEILING: AtomicU64 = AtomicU64::new(0);
 
 /// Categories of 64 MiB or less keep the title's budget: as a Series S four of them are 16, 8, 16 and 1 MiB, as a
 /// Series X 64, 8, 64 and 1 MiB (the five of the world are 80 to 1855 MiB on both). Lowered in the pool's ratio
@@ -164,13 +164,17 @@ fn scaled(own: u64, to: u64, pool: u64) -> u64 {
 /// `LARP_STREAM_FLOOR_MB`), goes up a step only while the pool is full and the card has [`auto::HEADROOM`] to
 /// spare under its target, and down by at least what the card is over; never under the floor, never over the
 /// title's own. A card under 10 GiB keeps the fixed third ([`auto_stream_budget`]).
-mod auto {
+pub(crate) mod auto {
     use super::*;
 
     pub(super) const STEP: u64 = 256 << 20;
     pub(super) const HEADROOM: u64 = 2 << 30;
-    pub(super) const GROW_TICKS: u32 = 5;
-    const TICK: std::time::Duration = std::time::Duration::from_secs(2);
+    /// Soft card-memory reserve kept below [`crate::cardmem::Figures::target`] when
+    /// expanding the managed pool on refusals. `Figures::target` already subtracts
+    /// max(budget/32, 160 MiB) (~308 MiB on 12 GB), so keeping 128 MiB here preserves
+    /// ~436 MiB total margin under the DXGI budget instead of double-reserving ~820 MiB.
+    pub(crate) const MANAGED_RESERVE: u64 = 128 << 20;
+
 
     /// Enabled when `LARP_STREAM_AUTO` asks for it (`1`/`on`), or by default
     /// on 10–14 GiB cards (e.g. 12 GB RX 6750 XT) when unset so Series X's
@@ -217,8 +221,8 @@ mod auto {
     }
 
     /// Writes the pool budget `to` and the category budgets in its ratio to the title's `own`.
-    fn set(own: u64, to: u64) {
-        let t = title();
+    pub(super) fn set(lock: &Locked<'_>, own: u64, to: u64) {
+        let t = lock.0;
         for (i, c) in CATEGORY_OWN.iter().enumerate() {
             let v = scaled(c.load(Relaxed), to, own);
             // SAFETY: the title's category budgets, eight bytes each in its image; an aligned store the
@@ -229,54 +233,41 @@ mod auto {
         unsafe { (t.budget as *mut u64).write_volatile(to) };
     }
 
-    pub(super) fn start(own: u64, floor: u64, ceiling: u64) {
-        tracing::info!(
-            own_mb = own >> 20,
-            floor_mb = floor >> 20,
-            ceiling_mb = ceiling >> 20,
-            start_mb = LOWERED.load(Relaxed) >> 20,
-            "streamed memory: the pool budget follows the card's memory (LARP_STREAM_AUTO)"
-        );
-        let spawned = std::thread::Builder::new().name("larp-stream-auto".into()).spawn(move || {
-            let mut full_ticks: u32 = 0;
-            loop {
-                std::thread::sleep(TICK);
-                let Some(f) = crate::cardmem::figures() else { continue };
-                let now = LOWERED.load(Relaxed);
-                // SAFETY: the title's counter, eight bytes in its mapped image (read without its lock: a
-                // figure a step may be off by a hand-out).
-                let pool_used = unsafe { (title().used as *const u64).read_volatile() };
-                let candidate = next(now, ceiling, floor, pool_used, f.used, f.target());
-                let to = if candidate < now {
-                    full_ticks = 0;
-                    candidate
-                } else if candidate > now {
-                    // Up only after the pool has stood full for a while: one full moment is a load passing.
-                    full_ticks += 1;
-                    if full_ticks < GROW_TICKS || paused_now() {
-                        continue;
-                    }
-                    full_ticks = 0;
-                    candidate
-                } else {
-                    full_ticks = 0;
-                    continue;
-                };
-                set(own, to);
-                LOWERED.store(to, Relaxed);
-                tracing::info!(
-                    from_mb = now >> 20,
-                    to_mb = to >> 20,
-                    pool_used_mb = pool_used >> 20,
-                    card_used_mb = f.used >> 20,
-                    card_target_mb = f.target() >> 20,
-                    "streamed memory: pool budget moved with the card's memory (LARP_STREAM_AUTO)"
-                );
-            }
-        });
-        if let Err(e) = spawned {
-            tracing::warn!(error = %e, "streamed memory: no thread to move the pool budget; it stays at its start");
+    // Run on the existing frame tick. The old background thread tracked a
+    // second budget, overwriting increases made by the foreground pager.
+    // Keep 512 MiB for transient uploads on the fast path. For sustained
+    // demand allow a larger step only with the full 2 GiB headroom.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn managed(
+        now: u64, floor: u64, ceiling: u64, live: u64, refused: u64, calm: u64, card: u64, target: u64,
+    ) -> u64 {
+        if card > target {
+            return next(now, ceiling, floor, live, card, target).max(live).min(now);
         }
+        if refused > 0 {
+            // A busy drive can leave less than one step above the upload
+            // reserve. In that narrow window, credit unused pool space
+            // first so repeated refusals cannot grant the same slack twice.
+            // Round down to the pager's 64 KiB allocation unit.
+            let room = target.saturating_sub(card).saturating_sub(MANAGED_RESERVE);
+            if room >= ELASTIC_STEP {
+                return (now + ELASTIC_STEP).min(ceiling);
+            }
+            let extra = room.saturating_sub(now.saturating_sub(live)) & !0xFFFF;
+            return now.saturating_add(extra.min(ceiling.saturating_sub(now)));
+        }
+        if calm != 0 && calm.is_multiple_of(ELASTIC_CALM) {
+            let grow = next(now, ceiling, floor, live, card, target);
+            if grow > now {
+                return grow;
+            }
+            // Leave one full step of slack after shrinking, preventing
+            // growth and shrinkage alternating in an unchanged scene.
+            if now >= live.saturating_add(2 * STEP) {
+                return now.saturating_sub(STEP).max(floor);
+            }
+        }
+        now
     }
 }
 
@@ -448,7 +439,6 @@ fn lower_budget() {
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     OWN_BUDGET.store(own, Relaxed);
-    LOWERED.store(asked, Relaxed);
     for (i, c) in categories.iter().enumerate() {
         CATEGORY_OWN[i].store(c[0], Relaxed);
     }
@@ -462,7 +452,10 @@ fn lower_budget() {
         mb(1)
     );
     if managed {
-        auto::start(own, asked, auto_ceiling(own, asked, physical));
+        let ceiling = auto_ceiling(own, asked, physical);
+        MANAGED_CEILING.store(ceiling, Relaxed);
+        tracing::info!(own_mb = own >> 20, floor_mb = asked >> 20, ceiling_mb = ceiling >> 20,
+            "streamed memory: managed pool and categories follow one frame budget");
     }
 }
 
@@ -474,6 +467,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+    MANAGED_CEILING.store(0, Relaxed);
     lower_budget();
     elastic_arm(pages as u64 * PAGE as u64);
     tracing::debug!(
@@ -568,6 +562,10 @@ impl Locked<'_> {
     }
     /// Checks additional committed bytes, not space reused in a small page.
     fn allows(&self, bytes: u64) -> bool {
+        self.allows_for(bytes, false)
+    }
+
+    fn allows_for(&self, bytes: u64, small_page: bool) -> bool {
         // The budget's check with the pause's loan ([`Self::refuses`]).
         if self.used().checked_add(bytes).is_some() && !self.refuses(bytes) {
             return true;
@@ -575,6 +573,11 @@ impl Locked<'_> {
         self.starve();
         add(REFUSED_BUDGET, 1);
         refused_for_budget();
+        if small_page {
+            REFUSAL_BUDGET_SMALL.fetch_add(1, Relaxed);
+        } else {
+            REFUSAL_BUDGET_MAP.fetch_add(1, Relaxed);
+        }
         false
     }
     fn starve(&self) {
@@ -957,6 +960,7 @@ impl State {
         let Some(page) = self.buddy.take(order) else {
             add(REFUSED_ROOM, 1);
             refused_any();
+            REFUSAL_ROOM_BLOCK.fetch_add(1, Relaxed);
             return None;
         };
         let committed = (round64k(bytes) / PAGE as u64) as u32;
@@ -964,6 +968,7 @@ impl State {
             self.buddy.give(page, order);
             add(REFUSED_ROOM, 1);
             refused_any();
+            REFUSAL_ROOM_COMMIT_BLOCK.fetch_add(1, Relaxed);
             return None;
         }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
@@ -1054,19 +1059,21 @@ impl State {
                 return Some(self.address(page) + slot as usize * SLOT);
             }
         }
-        if !t.allows(PAGE as u64) {
+        if !t.allows_for(PAGE as u64, true) {
             return None;
         }
         self.settle();
         let Some(page) = self.buddy.take(0) else {
             add(REFUSED_ROOM, 1);
             refused_any();
+            REFUSAL_ROOM_SMALL_SLOT.fetch_add(1, Relaxed);
             return None;
         };
         if !self.commit(page, 1) {
             self.buddy.give(page, 0);
             add(REFUSED_ROOM, 1);
             refused_any();
+            REFUSAL_ROOM_COMMIT_SMALL.fetch_add(1, Relaxed);
             return None;
         }
         t.set_used(t.used() + PAGE as u64);
@@ -1354,11 +1361,7 @@ impl Drop for WaiterGuard<'_> {
 /// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
 /// the pool budget or arena room is exhausted. Must be called AFTER dropping
 /// [`Locked`] and [`state()`].
-fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
-    if backoff.is_zero() {
-        return;
-    }
-    let epoch = kind.epoch();
+fn bump_refusal_spin(kind: RefusalKind, epoch: u64) -> bool {
     let idx = kind.spin_index();
     let should_wait = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
@@ -1373,18 +1376,55 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         }
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    if !should_wait {
+    should_wait
+}
+
+fn refusal_park_from(val: Option<&str>) -> bool {
+    !matches!(val.map(str::trim), Some("0") | Some("off") | Some("false") | Some("no"))
+}
+
+fn refusal_park() -> bool {
+    static PARK: OnceLock<bool> = OnceLock::new();
+    *PARK.get_or_init(|| refusal_park_from(std::env::var("LARP_REFUSAL_PARK").ok().as_deref()))
+}
+
+fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
+    if backoff.is_zero() {
         return;
     }
+    let epoch = kind.epoch();
+    if !bump_refusal_spin(kind, epoch) {
+        return;
+    }
+    REFUSAL_SPIN_STREAKS.fetch_add(1, Relaxed);
+    REFUSAL_SPIN_WAITS.fetch_add(1, Relaxed);
+    let wait_started = Instant::now();
     kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    REFUSAL_SPIN_WAIT_US.fetch_add(wait_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64, Relaxed);
 }
 
 fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, backoff, || {});
 }
 
+fn backoff_refusal_with_park(kind: RefusalKind, park: bool) {
+    if park {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+        return;
+    }
+    let epoch = kind.epoch();
+    if !bump_refusal_spin(kind, epoch) {
+        return;
+    }
+    REFUSAL_SPIN_STREAKS.fetch_add(1, Relaxed);
+    REFUSAL_SPIN_WAITS.fetch_add(1, Relaxed);
+    let wait_started = Instant::now();
+    std::thread::yield_now();
+    REFUSAL_SPIN_WAIT_US.fetch_add(wait_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64, Relaxed);
+}
+
 fn backoff_refusal(kind: RefusalKind) {
-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    backoff_refusal_with_park(kind, refusal_park());
 }
 
 /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
@@ -1412,6 +1452,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
             true
         }
         Err(kind) => {
+            note_refusal_kind(kind);
             backoff_refusal(kind);
             false
         }
@@ -1451,12 +1492,15 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8) -> Re
                 t.starve();
                 add(REFUSED_BUDGET, 1);
                 refused_for_budget();
+                REFUSAL_BUDGET_OVERFLOW.fetch_add(1, Relaxed);
+                note_refused_map_request(virtuals, physicals, size);
                 return Err(RefusalKind::Budget);
             };
             blocks = total;
         }
     }
-    if !t.allows(blocks) {
+    if !t.allows_for(blocks, false) {
+        note_refused_map_request(virtuals, physicals, size);
         return Err(RefusalKind::Budget);
     }
     t.set_used(t.used() + blocks);
@@ -1489,6 +1533,8 @@ unsafe fn alloc_map_locked_inner(t: &Locked, st: &mut State, map: *mut u8) -> Re
         }
         t.set_used(t.used() - blocks);
         add(REFUSED_MAPS, 1);
+        REFUSAL_ROLLED_BACK_MAPS.fetch_add(1, Relaxed);
+        note_refused_map_request(virtuals, physicals, size);
         return Err(refusal_kind);
     }
     for i in 0..count {
@@ -1712,6 +1758,267 @@ fn refused_for_budget() {
     REFUSED_FOR_BUDGET.fetch_add(1, Relaxed);
 }
 
+// Non-consuming cumulative refusal telemetry for interval diagnostics
+// (`crate::cardmem`): never alters `REFUSED_TOTAL` / `REFUSED_FOR_BUDGET`.
+static REFUSAL_BUDGET_MAP: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_BUDGET_SMALL: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_BUDGET_OVERFLOW: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_ROOM_BLOCK: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_ROOM_COMMIT_BLOCK: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_ROOM_SMALL_SLOT: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_ROOM_COMMIT_SMALL: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_ROLLED_BACK_MAPS: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_KIND_BUDGET: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_KIND_CPU_SLOTS: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_KIND_GPU_SLOTS: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_SPIN_STREAKS: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_SPIN_WAITS: AtomicU64 = AtomicU64::new(0);
+static REFUSAL_SPIN_WAIT_US: AtomicU64 = AtomicU64::new(0);
+static REQ_MAPS: AtomicU64 = AtomicU64::new(0);
+static REQ_BYTES: AtomicU64 = AtomicU64::new(0);
+static REQ_MAX_BYTES: AtomicU64 = AtomicU64::new(0);
+static REQ_SMALL_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static REQ_BIG_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static REQ_BUCKET_LE_64K: AtomicU64 = AtomicU64::new(0);
+static REQ_BUCKET_LE_1M: AtomicU64 = AtomicU64::new(0);
+static REQ_BUCKET_LE_4M: AtomicU64 = AtomicU64::new(0);
+static REQ_BUCKET_GT_4M: AtomicU64 = AtomicU64::new(0);
+
+fn note_refusal_kind(kind: RefusalKind) {
+    match kind {
+        RefusalKind::Budget => {
+            REFUSAL_KIND_BUDGET.fetch_add(1, Relaxed);
+        }
+        RefusalKind::CpuSlots(_) => {
+            REFUSAL_KIND_CPU_SLOTS.fetch_add(1, Relaxed);
+        }
+        RefusalKind::GpuSlots(_) => {
+            REFUSAL_KIND_GPU_SLOTS.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn note_refused_map_request(virtuals: usize, physicals: usize, size: impl Fn(usize) -> u64) {
+    let mut total_bytes = 0u64;
+    let mut small_chunks = 0u64;
+    let mut big_chunks = 0u64;
+    for i in 0..virtuals + physicals {
+        let s = size(i);
+        total_bytes = total_bytes.saturating_add(s);
+        if s < BIG {
+            small_chunks += 1;
+        } else {
+            big_chunks += 1;
+        }
+    }
+    REQ_MAPS.fetch_add(1, Relaxed);
+    REQ_BYTES.fetch_add(total_bytes, Relaxed);
+    REQ_MAX_BYTES.fetch_max(total_bytes, Relaxed);
+    REQ_SMALL_CHUNKS.fetch_add(small_chunks, Relaxed);
+    REQ_BIG_CHUNKS.fetch_add(big_chunks, Relaxed);
+    if total_bytes <= 64 << 10 {
+        REQ_BUCKET_LE_64K.fetch_add(1, Relaxed);
+    } else if total_bytes <= 1 << 20 {
+        REQ_BUCKET_LE_1M.fetch_add(1, Relaxed);
+    } else if total_bytes <= 4 << 20 {
+        REQ_BUCKET_LE_4M.fetch_add(1, Relaxed);
+    } else {
+        REQ_BUCKET_GT_4M.fetch_add(1, Relaxed);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u64)]
+pub(crate) enum GrowthReason {
+    Idle = 0,
+    Healthy = 1,
+    GrewStep = 2,
+    GrewPartial = 3,
+    ShrankOverTarget = 4,
+    ShrankCalm = 5,
+    BlockedPaused = 6,
+    BlockedCeiling = 7,
+    BlockedReserve = 8,
+    BlockedCardOverTarget = 9,
+    BlockedLockMismatch = 10,
+    NonBudgetOnly = 11,
+}
+
+impl GrowthReason {
+    pub(crate) fn from_raw(v: u64) -> Self {
+        match v {
+            1 => Self::Healthy,
+            2 => Self::GrewStep,
+            3 => Self::GrewPartial,
+            4 => Self::ShrankOverTarget,
+            5 => Self::ShrankCalm,
+            6 => Self::BlockedPaused,
+            7 => Self::BlockedCeiling,
+            8 => Self::BlockedReserve,
+            9 => Self::BlockedCardOverTarget,
+            10 => Self::BlockedLockMismatch,
+            11 => Self::NonBudgetOnly,
+            _ => Self::Idle,
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Healthy => "healthy",
+            Self::GrewStep => "grew_step",
+            Self::GrewPartial => "grew_partial",
+            Self::ShrankOverTarget => "shrank_over_target",
+            Self::ShrankCalm => "shrank_calm",
+            Self::BlockedPaused => "blocked_paused",
+            Self::BlockedCeiling => "blocked_ceiling",
+            Self::BlockedReserve => "blocked_reserve",
+            Self::BlockedCardOverTarget => "blocked_card_over_target",
+            Self::BlockedLockMismatch => "blocked_lock_mismatch",
+            Self::NonBudgetOnly => "non_budget_only",
+        }
+    }
+}
+
+const GROWTH_REASONS: usize = 12;
+static GROWTH_COUNTS: [AtomicU64; GROWTH_REASONS] = [const { AtomicU64::new(0) }; GROWTH_REASONS];
+static ELASTIC_ANY_SEEN: AtomicU64 = AtomicU64::new(0);
+static LAST_GROWTH_REASON: AtomicU64 = AtomicU64::new(0);
+static LAST_GROWTH_BUDGET: AtomicU64 = AtomicU64::new(0);
+static LAST_GROWTH_NEXT: AtomicU64 = AtomicU64::new(0);
+static LAST_GROWTH_CEILING: AtomicU64 = AtomicU64::new(0);
+static LAST_GROWTH_HEADROOM: AtomicU64 = AtomicU64::new(0);
+
+#[allow(clippy::too_many_arguments)]
+fn classify_growth_reason(
+    managed: bool,
+    paused: bool,
+    now: u64,
+    next: u64,
+    ceiling: u64,
+    live: u64,
+    refused_budget: u64,
+    refused_total_delta: u64,
+    card: u64,
+    target: u64,
+    lock_mismatch: bool,
+) -> GrowthReason {
+    if lock_mismatch {
+        return GrowthReason::BlockedLockMismatch;
+    }
+    if managed && paused {
+        return GrowthReason::BlockedPaused;
+    }
+    if next > now {
+        return if next - now >= ELASTIC_STEP {
+            GrowthReason::GrewStep
+        } else {
+            GrowthReason::GrewPartial
+        };
+    }
+    if next < now {
+        return if card > target {
+            GrowthReason::ShrankOverTarget
+        } else {
+            GrowthReason::ShrankCalm
+        };
+    }
+    if refused_budget > 0 {
+        if card > target {
+            return GrowthReason::BlockedCardOverTarget;
+        }
+        if now >= ceiling {
+            return GrowthReason::BlockedCeiling;
+        }
+        let reserve = if managed { auto::MANAGED_RESERVE } else { 0 };
+        let room = target.saturating_sub(card).saturating_sub(reserve);
+        if room < 65536 || room.saturating_sub(now.saturating_sub(live)) < 65536 {
+            return GrowthReason::BlockedReserve;
+        }
+        return GrowthReason::Idle;
+    }
+    if refused_total_delta > 0 {
+        return GrowthReason::NonBudgetOnly;
+    }
+    GrowthReason::Healthy
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct RefusalSnapshot {
+    pub(crate) refused_total: u64,
+    pub(crate) refused_for_budget: u64,
+    pub(crate) budget_map: u64,
+    pub(crate) budget_small: u64,
+    pub(crate) budget_overflow: u64,
+    pub(crate) room_block: u64,
+    pub(crate) room_commit_block: u64,
+    pub(crate) room_small_slot: u64,
+    pub(crate) room_commit_small: u64,
+    pub(crate) rolled_back_maps: u64,
+    pub(crate) kind_budget: u64,
+    pub(crate) kind_cpu_slots: u64,
+    pub(crate) kind_gpu_slots: u64,
+    pub(crate) spin_streaks: u64,
+    pub(crate) spin_waits: u64,
+    pub(crate) spin_wait_us: u64,
+    pub(crate) req_maps: u64,
+    pub(crate) req_bytes: u64,
+    pub(crate) req_max_bytes: u64,
+    pub(crate) req_small_chunks: u64,
+    pub(crate) req_big_chunks: u64,
+    pub(crate) req_le_64k: u64,
+    pub(crate) req_le_1m: u64,
+    pub(crate) req_le_4m: u64,
+    pub(crate) req_gt_4m: u64,
+    pub(crate) growth_counts: [u64; GROWTH_REASONS],
+    pub(crate) last_growth_reason: u64,
+    pub(crate) last_budget: u64,
+    pub(crate) last_next_budget: u64,
+    pub(crate) last_ceiling: u64,
+    pub(crate) last_headroom: u64,
+}
+
+pub(crate) fn refusal_snapshot(reset_max: bool) -> RefusalSnapshot {
+    let req_max_bytes = if reset_max {
+        REQ_MAX_BYTES.swap(0, Relaxed)
+    } else {
+        REQ_MAX_BYTES.load(Relaxed)
+    };
+    RefusalSnapshot {
+        refused_total: REFUSED_TOTAL.load(Relaxed),
+        refused_for_budget: REFUSED_FOR_BUDGET.load(Relaxed),
+        budget_map: REFUSAL_BUDGET_MAP.load(Relaxed),
+        budget_small: REFUSAL_BUDGET_SMALL.load(Relaxed),
+        budget_overflow: REFUSAL_BUDGET_OVERFLOW.load(Relaxed),
+        room_block: REFUSAL_ROOM_BLOCK.load(Relaxed),
+        room_commit_block: REFUSAL_ROOM_COMMIT_BLOCK.load(Relaxed),
+        room_small_slot: REFUSAL_ROOM_SMALL_SLOT.load(Relaxed),
+        room_commit_small: REFUSAL_ROOM_COMMIT_SMALL.load(Relaxed),
+        rolled_back_maps: REFUSAL_ROLLED_BACK_MAPS.load(Relaxed),
+        kind_budget: REFUSAL_KIND_BUDGET.load(Relaxed),
+        kind_cpu_slots: REFUSAL_KIND_CPU_SLOTS.load(Relaxed),
+        kind_gpu_slots: REFUSAL_KIND_GPU_SLOTS.load(Relaxed),
+        spin_streaks: REFUSAL_SPIN_STREAKS.load(Relaxed),
+        spin_waits: REFUSAL_SPIN_WAITS.load(Relaxed),
+        spin_wait_us: REFUSAL_SPIN_WAIT_US.load(Relaxed),
+        req_maps: REQ_MAPS.load(Relaxed),
+        req_bytes: REQ_BYTES.load(Relaxed),
+        req_max_bytes,
+        req_small_chunks: REQ_SMALL_CHUNKS.load(Relaxed),
+        req_big_chunks: REQ_BIG_CHUNKS.load(Relaxed),
+        req_le_64k: REQ_BUCKET_LE_64K.load(Relaxed),
+        req_le_1m: REQ_BUCKET_LE_1M.load(Relaxed),
+        req_le_4m: REQ_BUCKET_LE_4M.load(Relaxed),
+        req_gt_4m: REQ_BUCKET_GT_4M.load(Relaxed),
+        growth_counts: std::array::from_fn(|i| GROWTH_COUNTS[i].load(Relaxed)),
+        last_growth_reason: LAST_GROWTH_REASON.load(Relaxed),
+        last_budget: LAST_GROWTH_BUDGET.load(Relaxed),
+        last_next_budget: LAST_GROWTH_NEXT.load(Relaxed),
+        last_ceiling: LAST_GROWTH_CEILING.load(Relaxed),
+        last_headroom: LAST_GROWTH_HEADROOM.load(Relaxed),
+    }
+}
+
 /// The title's pool use and budget, in bytes; read without its lock, for
 /// the pressure.
 fn title_use() -> (u64, u64) {
@@ -1770,7 +2077,9 @@ fn elastic_arm(arena: u64) {
     // without its lock, for the elastic budget's bounds.
     let own = unsafe { (title().budget as *const u64).read_volatile() };
     ELASTIC_BASE.store(own, Relaxed);
-    ELASTIC_MOST.store(own.max(arena), Relaxed);
+    let ceiling = MANAGED_CEILING.load(Relaxed);
+    let most = if ceiling == 0 { arena } else { arena.min(ceiling) };
+    ELASTIC_MOST.store(own.max(most), Relaxed);
 }
 
 /// The elastic budget's next value: `budget` now, `base` and `most` its
@@ -1803,13 +2112,17 @@ fn elastic_next(
 /// One frame's step of the elastic budget (comment above), with the card's
 /// use, the free space in the texture heaps and the target: the new budget
 /// if it moved.
-pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
+/// Query D3D12MA lazily. Managed budgets use card headroom directly and
+/// should never need to walk the allocator's pools for this calculation.
+pub(crate) fn elastic_tick(card: u64, room: impl FnOnce() -> u64, target: u64) -> Option<u64> {
     let base = ELASTIC_BASE.load(Relaxed);
     if base == 0 || ARENA[1].load(Relaxed) == 0 {
         return None;
     }
     let total = REFUSED_FOR_BUDGET.load(Relaxed);
     let refused = total.saturating_sub(ELASTIC_SEEN.swap(total, Relaxed));
+    let any_total = REFUSED_TOTAL.load(Relaxed);
+    let refused_total_delta = any_total.saturating_sub(ELASTIC_ANY_SEEN.swap(any_total, Relaxed));
     let calm = if refused > 0 {
         ELASTIC_CALM_FRAMES.store(0, Relaxed);
         0
@@ -1817,15 +2130,70 @@ pub(crate) fn elastic_tick(card: u64, room: u64, target: u64) -> Option<u64> {
         ELASTIC_CALM_FRAMES.fetch_add(1, Relaxed) + 1
     };
     let (used, budget) = title_use();
-    let next = elastic_next(budget, base, ELASTIC_MOST.load(Relaxed), used, refused, calm, card, room, target);
-    if next == budget {
+    let most = ELASTIC_MOST.load(Relaxed);
+    let managed = MANAGED_CEILING.load(Relaxed) != 0;
+    let next = if managed {
+        auto::managed(budget, base, most, used, refused, calm, card, target)
+    } else {
+        elastic_next(budget, base, most, used, refused, calm, card, room(), target)
+    };
+    let paused = managed && paused_now();
+    let record_growth = |reason: GrowthReason, next_budget: u64| {
+        GROWTH_COUNTS[reason as usize].fetch_add(1, Relaxed);
+        LAST_GROWTH_REASON.store(reason as u64, Relaxed);
+        LAST_GROWTH_BUDGET.store(budget, Relaxed);
+        LAST_GROWTH_NEXT.store(next_budget, Relaxed);
+        LAST_GROWTH_CEILING.store(most, Relaxed);
+        LAST_GROWTH_HEADROOM.store(target.saturating_sub(card), Relaxed);
+    };
+    if next == budget || paused {
+        let reason = classify_growth_reason(
+            managed,
+            paused,
+            budget,
+            next,
+            most,
+            used,
+            refused,
+            refused_total_delta,
+            card,
+            target,
+            false,
+        );
+        record_growth(reason, budget);
         return None;
     }
     let l = Locked::take();
-    // SAFETY: the title's pool budget, eight bytes in its image, written
-    // under its lock as its pager reads it.
-    unsafe { (l.0.budget as *mut u64).write_volatile(next) };
+    // A hand-out may have landed after title_use(). Never move the
+    // budget below live allocations, or absorb a temporary pause loan.
+    if l.budget() != budget || (next < budget && l.used() > next) {
+        record_growth(GrowthReason::BlockedLockMismatch, budget);
+        return None;
+    }
+    let reason = classify_growth_reason(
+        managed,
+        false,
+        budget,
+        next,
+        most,
+        used,
+        refused,
+        refused_total_delta,
+        card,
+        target,
+        false,
+    );
+    record_growth(reason, next);
+    if managed {
+        auto::set(&l, OWN_BUDGET.load(Relaxed), next);
+    } else {
+        // SAFETY: the pool budget is written under the pager lock.
+        unsafe { (l.0.budget as *mut u64).write_volatile(next) };
+    }
     drop(l);
+    if managed {
+        tracing::debug!(from_mb = budget >> 20, to_mb = next >> 20, "managed streaming budget changed");
+    }
     Some(next)
 }
 
@@ -1896,6 +2264,46 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod auto_tests {
     use super::*;
+
+    #[test]
+    fn managed_refusal_can_use_the_last_partial_step_above_the_reserve() {
+        const M: u64 = 1 << 20;
+        let reserve_mb = auto::MANAGED_RESERVE / M;
+        let budget = 3632 * M;
+        let live = 3631 * M;
+        let target = 9971 * M;
+        let step = |now, used, ceiling, room, refused| {
+            auto::managed(now, 3600 * M, ceiling, used, refused, 0, target - room, target)
+        };
+        // Reserve `MANAGED_RESERVE` below target and account for the 1 MiB unused slack in `now - live`.
+        let raised = step(budget, live, 4080 * M, (reserve_mb + 27) * M, 1);
+        assert_eq!(raised, 3658 * M);
+        assert_eq!(step(raised, live, 4080 * M, (reserve_mb + 27) * M, 1), raised);
+        assert_eq!(step(budget, live, 4080 * M, (reserve_mb + 27) * M, 0), budget);
+        assert_eq!(step(budget, live, 3640 * M, (reserve_mb + 27) * M, 1), 3640 * M);
+        assert_eq!(step(budget, budget, 4080 * M, auto::MANAGED_RESERVE + 65535, 1), budget);
+        assert_eq!(step(budget, budget, 4080 * M, auto::MANAGED_RESERVE + 65536, 1), budget + 65536);
+        assert_eq!(step(budget, budget, 4080 * M, auto::MANAGED_RESERVE + ELASTIC_STEP, 1), budget + ELASTIC_STEP);
+    }
+
+    #[test]
+    fn managed_growth_and_recovery_respect_live_pages_and_ceiling() {
+        const M: u64 = 1 << 20;
+        let step = |now, live, refused, calm, card| {
+            auto::managed(now * M, 2000 * M, 3977 * M, live * M, refused, calm, card * M, 9920 * M)
+        };
+        assert_eq!(step(2736, 2735, 1, 0, 7500), 2768 * M);
+        assert_eq!(step(3968, 3967, 1, 0, 7500), 3977 * M);
+        // 320 MiB headroom below target is above `MANAGED_RESERVE` (128 MiB), so burst growth succeeds;
+        // inside `MANAGED_RESERVE` (70 MiB headroom) growth stops safely below target.
+        assert_eq!(step(2736, 2735, 1, 0, 9600), 2768 * M);
+        assert_eq!(step(2736, 2735, 1, 0, 9850), 2736 * M);
+        assert_eq!(step(2736, 2735, 0, 1, 10100), 2735 * M);
+        assert_eq!(step(2736, 3000, 0, 1, 10100), 2736 * M);
+        assert_eq!(step(2736, 1980, 0, ELASTIC_CALM, 7500), 2480 * M);
+        assert_eq!(step(2736, 2735, 0, ELASTIC_CALM, 7500), 2992 * M);
+        assert_eq!(step(2000, 1550, 0, 1, 10500), 2000 * M);
+    }
 
     #[test]
     fn the_managed_pool_moves_with_the_card() {
@@ -2427,6 +2835,29 @@ mod tests {
     }
 
     #[test]
+    fn refusal_backoff_parks_by_default_and_yields_when_disabled() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(refusal_park_from(None));
+        assert!(!refusal_park_from(Some("0")));
+        assert!(refusal_park_from(Some("1")));
+        assert!(refusal_park());
+        reset_refusal_spin();
+
+        let waits_before = REFUSAL_SPIN_WAITS.load(Relaxed);
+        let t0 = std::time::Instant::now();
+        for _ in 0..(REFUSAL_SPIN_THRESHOLD + 8) {
+            backoff_refusal_with_park(RefusalKind::Budget, false);
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(12),
+            "yield backoff must not sleep on Windows timer tick (took {elapsed:?})"
+        );
+        assert_eq!(REFUSAL_SPIN_WAITS.load(Relaxed), waits_before + 8);
+        assert_all_waiters_zero();
+    }
+
+    #[test]
     fn slot_only_free_keeps_budget_backoff_throttled_until_last_slot_empties_page() {
         let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let breaches_before = BREACHES.load(Relaxed);
@@ -2518,4 +2949,77 @@ mod tests {
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
     }
+
+    #[test]
+    fn refusal_telemetry_tracks_reasons_and_sizes_without_consuming_controllers() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let before = super::refusal_snapshot(true);
+        let elastic_before = ELASTIC_FOR_TEST_LOAD();
+
+        {
+            let _arena = TestArena::open(2, (4 * PAGE) as u64);
+            let (p0, _, _) = pressure_sample().unwrap();
+            let mut big = single_physical_map((3 * PAGE) as u64);
+            assert!(!unsafe { alloc_map(big.as_mut_ptr()) });
+            let (p1, _, _) = pressure_sample().unwrap();
+            assert_eq!(p1 - p0, 1);
+        }
+        let room_snap = super::refusal_snapshot(false);
+        assert!(room_snap.room_block >= before.room_block + 1);
+        assert!(room_snap.rolled_back_maps >= before.rolled_back_maps + 1);
+        assert_eq!(room_snap.budget_map, before.budget_map);
+        assert_eq!(room_snap.refused_for_budget, before.refused_for_budget);
+
+        {
+            let _arena = TestArena::open(8, (2 * PAGE) as u64);
+            let mut big = single_physical_map((3 * PAGE) as u64);
+            assert!(!unsafe { alloc_map(big.as_mut_ptr()) });
+            let mut p1 = single_physical_map(SLOT as u64);
+            let mut v1 = single_virtual_map(SLOT as u64);
+            assert!(unsafe { alloc_map(p1.as_mut_ptr()) });
+            assert!(unsafe { alloc_map(v1.as_mut_ptr()) });
+            let mut over_small = single_physical_map((SLOT * 2) as u64);
+            let mut full_slots = Vec::new();
+            while unsafe { alloc_map(over_small.as_mut_ptr()) } {
+                full_slots.push(over_small);
+                over_small = single_physical_map((SLOT * 2) as u64);
+            }
+            for mut m in full_slots {
+                unsafe { free_map(m.as_mut_ptr()) };
+            }
+            unsafe {
+                free_map(v1.as_mut_ptr());
+                free_map(p1.as_mut_ptr());
+            }
+        }
+
+        let snap_peek = super::refusal_snapshot(false);
+        let snap_reset = super::refusal_snapshot(true);
+        assert_eq!(ELASTIC_FOR_TEST_LOAD(), elastic_before);
+        assert!(snap_peek.req_maps >= before.req_maps + 3);
+        assert!(snap_peek.budget_map >= before.budget_map + 1);
+        assert!(snap_peek.budget_small >= before.budget_small + 1);
+        assert!(snap_peek.req_le_64k >= before.req_le_64k + 1);
+        assert!(snap_peek.req_le_1m >= before.req_le_1m + 2);
+        assert_eq!(snap_reset.req_max_bytes, 3 * PAGE as u64);
+        assert_eq!(super::refusal_snapshot(false).req_max_bytes, 0);
+
+        assert_eq!(
+            classify_growth_reason(true, false, 3600 << 20, 3600 << 20, 4080 << 20, 3600 << 20, 5, 5, 9850 << 20, 9920 << 20, false),
+            GrowthReason::BlockedReserve
+        );
+        assert_eq!(
+            classify_growth_reason(true, false, 4080 << 20, 4080 << 20, 4080 << 20, 4080 << 20, 5, 5, 8000 << 20, 9920 << 20, false),
+            GrowthReason::BlockedCeiling
+        );
+        assert_eq!(
+            classify_growth_reason(true, false, 3600 << 20, 3600 << 20, 4080 << 20, 3500 << 20, 0, 12, 8000 << 20, 9920 << 20, false),
+            GrowthReason::NonBudgetOnly
+        );
+    }
+}
+
+#[cfg(test)]
+fn ELASTIC_FOR_TEST_LOAD() -> u64 {
+    ELASTIC_SEEN.load(Relaxed)
 }

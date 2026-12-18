@@ -680,6 +680,29 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+fn dstorage_yield_us() -> Option<u64> {
+    static YIELD_US: OnceLock<Option<u64>> = OnceLock::new();
+    *YIELD_US.get_or_init(|| match std::env::var("LARP_DSTORAGE_YIELD_US").ok().as_deref().map(str::trim) {
+        Some("yield" | "YIELD" | "on" | "ON" | "true" | "TRUE") => Some(0),
+        Some(v) => v.parse::<u64>().ok().filter(|&n| n > 0).map(|n| n.min(5_000)),
+        None => None,
+    })
+}
+
+fn maybe_yield_for_translators(request: &Request) {
+    if request.options & (ZLIB | BCPACK) == 0 {
+        return;
+    }
+    let Some(us) = dstorage_yield_us() else { return };
+    if larp_gpu::list::thin_waiters() {
+        if us == 0 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
@@ -700,6 +723,7 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        maybe_yield_for_translators(&job.request);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
