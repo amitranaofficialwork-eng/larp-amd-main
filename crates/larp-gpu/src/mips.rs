@@ -364,8 +364,8 @@ struct Change {
     /// Its buffers not yet landed and detiled.
     open: u32,
     issued: bool,
-    /// The new levels' pieces detiled from its buffers, (level, slice).
-    done: BTreeSet<(u32, u32)>,
+    /// One mask per slice, with a bit set for each detiled mip level.
+    done: PieceMasks,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -809,13 +809,46 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: BTreeSet::new(),
+        done: PieceMasks::new(),
         name,
         found,
         found_hashes,
         hashes: Hashes::new(),
         opened_at: std::time::Instant::now(),
     });
+}
+
+// Layouts have at most 16 mip levels. Keep a mask of completed title
+// levels per slice, with up to four slices inline. A volume uses slice 0.
+type PieceMasks = smallvec::SmallVec<[u16; 4]>;
+
+fn mark_pieces(done: &mut PieceMasks, pieces: impl IntoIterator<Item = (u32, u32)>) {
+    for (level, slice) in pieces {
+        let Some(bit) = 1u16.checked_shl(level) else {
+            continue;
+        };
+        let slice = slice as usize;
+        if slice >= done.len() {
+            done.resize(slice + 1, 0);
+        }
+        done[slice] |= bit;
+    }
+}
+
+fn level_mask((start, end): (u32, u32)) -> u16 {
+    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
+    from(start) & !from(end)
+}
+
+fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
+    let mask = level_mask(levels);
+    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
+    let present: usize = done
+        .iter()
+        .take(slices as usize)
+        .map(|bits| (bits & mask).count_ones() as usize)
+        .sum();
+    expected - present
 }
 
 /// The levels of `r`'s description.
@@ -1357,7 +1390,7 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
-        c.done.extend(d.done);
+        mark_pieces(&mut c.done, d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
         advance(&mut m.store, handle, r);
@@ -1959,10 +1992,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     }
     let layout = shape.layout();
     let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-    let missing = (c.new.0..c.new.1.min(layout.desc.mips))
-        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
-        .filter(|p| !c.done.contains(p))
-        .count();
+    let missing = missing_in_range(&c.done, (c.new.0, c.new.1.min(layout.desc.mips)), slices);
     if missing > 0 {
         premise(PLACE, || {
             format!(
@@ -4117,7 +4147,36 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit, kept_limit_with_room, retained_levels};
+    use super::{
+        PieceMasks, compaction_pressure, kept_limit, kept_limit_with_room, level_mask, mark_pieces, missing_in_range,
+        retained_levels,
+    };
+
+    #[test]
+    fn completion_masks_count_each_requested_piece_once() {
+        let mut done = PieceMasks::new();
+        let mut reference = std::collections::BTreeSet::new();
+        for batch in [
+            &[(15, 3), (15, 3), (0, 0), (1, 2)][..],
+            &[(0, 5), (15, 5), (1, 5), (7, 0)],
+            &[(0, 4), (15, 1), (15, 2), (15, 0), (15, 4)],
+        ] {
+            mark_pieces(&mut done, batch.iter().copied());
+            reference.extend(batch.iter().copied());
+            for slices in [1, 4, 5, 6, 7] {
+                for levels in [(0, 16), (15, 16), (1, 7), (0, 1), (7, 7), (16, 20), (5, 3)] {
+                    let missing = (levels.0..levels.1)
+                        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+                        .filter(|piece| !reference.contains(piece))
+                        .count();
+                    assert_eq!(missing_in_range(&done, levels, slices), missing);
+                }
+            }
+        }
+        assert_eq!(missing_in_range(&done, (15, 16), 6), 0);
+        assert_eq!(level_mask((15, u32::MAX)), 1 << 15);
+        assert_eq!(level_mask((16, u32::MAX)), 0);
+    }
 
     #[test]
     fn kept_cache_tracks_headroom_without_changing_manual_limits() {
@@ -4271,7 +4330,7 @@ mod read_pool_tests {
             hosted: None,
             open: 0,
             issued: true,
-            done: std::collections::BTreeSet::new(),
+            done: super::PieceMasks::new(),
             name: None,
             found: false,
             found_hashes: None,

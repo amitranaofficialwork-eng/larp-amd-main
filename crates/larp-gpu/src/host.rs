@@ -502,14 +502,25 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     let CopyScratch { mut starts, mut active, mut spans } = COPY_SCRATCH.take();
     starts.reserve(places.len());
     starts.extend(places.enumerate().filter_map(|(index, (buffer, at, len))| {
-        (len != 0).then_some((buffer, at, index, at + len))
+        let end = at.checked_add(len)?;
+        (len != 0).then_some((buffer, at, index, end))
     }));
     starts.sort_unstable();
     spans.reserve(starts.len());
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
-        // Sorting alone can resolve every upload to this destination.
-        if buffer.windows(2).all(|pair| pair[0].3 <= pair[1].1) {
-            spans.extend(buffer.iter().map(|&(_, from, copy, to)| CopySpan { copy, from, to }));
+        // Sorting can expose disjoint writes that arrived out of order.
+        // Stop before the first pair that needs last-writer resolution.
+        let prefix = buffer
+            .windows(2)
+            .position(|pair| pair[0].3 > pair[1].1)
+            .unwrap_or(buffer.len());
+        let (disjoint, buffer) = buffer.split_at(prefix);
+        spans.extend(
+            disjoint
+                .iter()
+                .map(|&(_, from, copy, to)| CopySpan { copy, from, to }),
+        );
+        if buffer.is_empty() {
             continue;
         }
         let mut next = buffer.iter().peekable();
@@ -554,6 +565,48 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
 #[cfg(test)]
 mod copy_span_tests {
     use super::copy_spans;
+
+    #[test]
+    fn overflowing_ranges_do_not_hide_valid_uploads_at_the_end_of_a_buffer() {
+        let uploads = [(0, u64::MAX - 8, 8), (0, u64::MAX - 4, 5), (1, u64::MAX, 1)];
+        let spans = copy_spans(uploads.into_iter());
+        assert_eq!(spans.len(), 1);
+        let span = spans[0];
+        assert_eq!((span.copy, span.from, span.to), (0, u64::MAX - 8, u64::MAX));
+    }
+
+    #[test]
+    fn disjoint_prefix_stops_before_the_first_overwrite_per_buffer() {
+        let uploads = [
+            (1, 8, 4),
+            (0, 4, 2),
+            (0, 10, 10),
+            (1, 0, 8),
+            (0, 0, 4),
+            (0, 14, 2),
+            (0, 4, 0),
+            (2, 0, 4),
+            (2, 0, 2),
+        ];
+        let spans: Vec<_> = copy_spans(uploads.into_iter())
+            .into_iter()
+            .map(|span| (span.copy, span.from, span.to))
+            .collect();
+        assert_eq!(
+            spans,
+            [
+                (4, 0, 4),
+                (1, 4, 6),
+                (2, 10, 14),
+                (5, 14, 16),
+                (2, 16, 20),
+                (3, 0, 8),
+                (0, 8, 12),
+                (8, 0, 2),
+                (7, 2, 4),
+            ]
+        );
+    }
 
     #[test]
     fn batches_match_uploads_applied_in_order() {
@@ -2765,7 +2818,7 @@ const MOST_PENDING_CLOSES: usize = 64;
 static PENDING_CLOSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 fn parse_defer_close(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 fn defer_close() -> bool {
@@ -10937,6 +10990,12 @@ impl Host {
         Ok((marks, last))
     }
 
+    /// Latest fence value completed by the card on host queue `of`.
+    pub(crate) fn completed_fence(&self, of: usize) -> u64 {
+        // SAFETY: a plain query.
+        unsafe { self.fences[of].GetCompletedValue() }
+    }
+
     /// Whether host queue `of` still has work signalled above `floor` that
     /// the card has not completed, checked without taking the `waited` or line locks.
     fn has_flights(&self, of: usize, floor: u64) -> bool {
@@ -12711,10 +12770,9 @@ impl HostList {
         self.close_native();
     }
 
-    /// Finish the title's recording work on its worker. Closes eagerly on the
-    /// recording worker by default so `Host::submit` does not serialize list
-    /// closes on the submitting thread; opt in to deferred submitter close
-    /// with `LARP_DEFER_CLOSE=1`.
+    /// Finish the title's recording work on its worker. Parks a bounded
+    /// number of native lists open for deferred submitter close by default
+    /// (`LARP_DEFER_CLOSE=0` opts out to eager worker close).
     pub(crate) fn close_title(&self) {
         self.prepare_close();
         let can_park =
@@ -18594,15 +18652,17 @@ mod lazy_touch_and_submit_tests {
     use std::sync::atomic::AtomicUsize;
 
     #[test]
-    fn defer_close_defaults_to_eager_worker_close_and_honors_opt_in() {
-        assert!(!parse_defer_close(None));
-        assert!(!parse_defer_close(Some("0")));
-        assert!(!parse_defer_close(Some("false")));
-        assert!(!parse_defer_close(Some("off")));
+    fn defer_close_defaults_to_deferred_and_honors_opt_out() {
+        assert!(parse_defer_close(None));
+        assert!(parse_defer_close(Some("")));
         assert!(parse_defer_close(Some("1")));
         assert!(parse_defer_close(Some("true")));
         assert!(parse_defer_close(Some("ON")));
         assert!(parse_defer_close(Some("yes")));
+        assert!(!parse_defer_close(Some("0")));
+        assert!(!parse_defer_close(Some("false")));
+        assert!(!parse_defer_close(Some("off")));
+        assert!(!parse_defer_close(Some("NO")));
     }
 
     #[test]

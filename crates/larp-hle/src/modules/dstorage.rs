@@ -28,8 +28,8 @@ use std::ffi::{CStr, c_char, c_void};
 use std::ops::{Deref, DerefMut};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
@@ -476,6 +476,279 @@ struct Scheduler {
     work: Condvar,
     /// A request finished (for full queues and `close`).
     finished: Condvar,
+    /// Lock-free 64 KiB page tracker for active address-destination reads.
+    in_flight: Arc<InFlightDestinations>,
+}
+
+/// 64 KiB page granularity matching `larp_gpu::pager::PAGE`.
+const IN_FLIGHT_PAGE_SHIFT: usize = 16;
+const IN_FLIGHT_PAGE_SIZE: usize = 1 << IN_FLIGHT_PAGE_SHIFT;
+/// 1,024 pages (64 MiB) per chunk, lazily allocated on first touched chunk.
+const IN_FLIGHT_CHUNK_PAGES: usize = 1024;
+const IN_FLIGHT_CHUNK_SHIFT: usize = 10;
+/// Open-addressed chunk directory covering up to 32 GiB of distinct 64 MiB chunks.
+const IN_FLIGHT_CHUNK_SLOTS: usize = 512;
+
+struct InFlightChunk {
+    total: AtomicUsize,
+    counts: [AtomicU32; IN_FLIGHT_CHUNK_PAGES],
+}
+
+impl InFlightChunk {
+    fn new() -> Self {
+        Self {
+            total: AtomicUsize::new(0),
+            counts: [const { AtomicU32::new(0) }; IN_FLIGHT_CHUNK_PAGES],
+        }
+    }
+}
+
+struct ChunkSlot {
+    /// `0` when unused; otherwise `chunk_key + 1`, published with `Release` after `chunk` is set.
+    key: AtomicU64,
+    chunk: OnceLock<Box<InFlightChunk>>,
+}
+
+impl ChunkSlot {
+    fn new() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            chunk: OnceLock::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InFlightQuery {
+    None,
+    Definite,
+    Maybe,
+}
+
+struct InFlightDestinations {
+    total: AtomicUsize,
+    overflow_reads: AtomicUsize,
+    insert_lock: Mutex<()>,
+    slots: Box<[ChunkSlot]>,
+}
+
+impl InFlightDestinations {
+    fn new() -> Self {
+        Self {
+            total: AtomicUsize::new(0),
+            overflow_reads: AtomicUsize::new(0),
+            insert_lock: Mutex::new(()),
+            slots: std::iter::repeat_with(ChunkSlot::new)
+                .take(IN_FLIGHT_CHUNK_SLOTS)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn page_span(at: usize, len: usize) -> (usize, usize) {
+        let end = at.saturating_add(len.max(1));
+        let first = at >> IN_FLIGHT_PAGE_SHIFT;
+        let last = end.saturating_sub(1).max(at) >> IN_FLIGHT_PAGE_SHIFT;
+        (first, last)
+    }
+
+    #[inline]
+    fn slot_start(chunk_key: u64) -> usize {
+        const _: () = assert!(IN_FLIGHT_CHUNK_SLOTS.is_power_of_two());
+        const SHIFT: u32 = 64 - IN_FLIGHT_CHUNK_SLOTS.trailing_zeros();
+        (chunk_key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> SHIFT) as usize
+    }
+
+    #[inline]
+    fn get_chunk(&self, chunk_key: u64) -> Option<&InFlightChunk> {
+        let tag = chunk_key + 1;
+        let start = Self::slot_start(chunk_key);
+        for offset in 0..IN_FLIGHT_CHUNK_SLOTS {
+            let slot = &self.slots[(start + offset) & (IN_FLIGHT_CHUNK_SLOTS - 1)];
+            let k = slot.key.load(Ordering::Acquire);
+            if k == tag {
+                return slot.chunk.get().map(Box::as_ref);
+            }
+            if k == 0 {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn get_or_insert_chunk(&self, chunk_key: u64) -> Option<&InFlightChunk> {
+        if let Some(chunk) = self.get_chunk(chunk_key) {
+            return Some(chunk);
+        }
+        let _guard = self.insert_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tag = chunk_key + 1;
+        let start = Self::slot_start(chunk_key);
+        for offset in 0..IN_FLIGHT_CHUNK_SLOTS {
+            let slot = &self.slots[(start + offset) & (IN_FLIGHT_CHUNK_SLOTS - 1)];
+            let k = slot.key.load(Ordering::Relaxed);
+            if k == tag {
+                return slot.chunk.get().map(Box::as_ref);
+            }
+            if k == 0 {
+                let _ = slot.chunk.set(Box::new(InFlightChunk::new()));
+                slot.key.store(tag, Ordering::Release);
+                return slot.chunk.get().map(Box::as_ref);
+            }
+        }
+        None
+    }
+
+    fn add(&self, at: usize, len: usize) -> bool {
+        let (first_page, last_page) = Self::page_span(at, len);
+        let page_count = last_page - first_page + 1;
+        if page_count > IN_FLIGHT_CHUNK_PAGES {
+            self.overflow_reads.fetch_add(1, Ordering::Release);
+            return true;
+        }
+        let first_chunk_key = (first_page >> IN_FLIGHT_CHUNK_SHIFT) as u64;
+        let last_chunk_key = (last_page >> IN_FLIGHT_CHUNK_SHIFT) as u64;
+        let Some(first_chunk) = self.get_or_insert_chunk(first_chunk_key) else {
+            self.overflow_reads.fetch_add(1, Ordering::Release);
+            return true;
+        };
+        let second_chunk = if last_chunk_key != first_chunk_key {
+            let Some(chunk) = self.get_or_insert_chunk(last_chunk_key) else {
+                self.overflow_reads.fetch_add(1, Ordering::Release);
+                return true;
+            };
+            Some(chunk)
+        } else {
+            None
+        };
+        self.total.fetch_add(1, Ordering::Release);
+        if let Some(second) = second_chunk {
+            let split = (first_chunk_key as usize + 1) << IN_FLIGHT_CHUNK_SHIFT;
+            first_chunk.total.fetch_add(1, Ordering::Release);
+            second.total.fetch_add(1, Ordering::Release);
+            for page in first_page..split {
+                first_chunk.counts[page & (IN_FLIGHT_CHUNK_PAGES - 1)].fetch_add(1, Ordering::Release);
+            }
+            for page in split..=last_page {
+                second.counts[page & (IN_FLIGHT_CHUNK_PAGES - 1)].fetch_add(1, Ordering::Release);
+            }
+        } else {
+            first_chunk.total.fetch_add(1, Ordering::Release);
+            for page in first_page..=last_page {
+                first_chunk.counts[page & (IN_FLIGHT_CHUNK_PAGES - 1)].fetch_add(1, Ordering::Release);
+            }
+        }
+        false
+    }
+
+    fn remove(&self, at: usize, len: usize, overflow: bool) {
+        if overflow {
+            self.overflow_reads.fetch_sub(1, Ordering::Release);
+            return;
+        }
+        let (first_page, last_page) = Self::page_span(at, len);
+        let first_chunk_key = (first_page >> IN_FLIGHT_CHUNK_SHIFT) as u64;
+        let last_chunk_key = (last_page >> IN_FLIGHT_CHUNK_SHIFT) as u64;
+        if let Some(first_chunk) = self.get_chunk(first_chunk_key) {
+            if last_chunk_key != first_chunk_key {
+                let split = (first_chunk_key as usize + 1) << IN_FLIGHT_CHUNK_SHIFT;
+                for page in first_page..split {
+                    first_chunk.counts[page & (IN_FLIGHT_CHUNK_PAGES - 1)].fetch_sub(1, Ordering::Release);
+                }
+                first_chunk.total.fetch_sub(1, Ordering::Release);
+                if let Some(second_chunk) = self.get_chunk(last_chunk_key) {
+                    for page in split..=last_page {
+                        second_chunk.counts[page & (IN_FLIGHT_CHUNK_PAGES - 1)].fetch_sub(1, Ordering::Release);
+                    }
+                    second_chunk.total.fetch_sub(1, Ordering::Release);
+                }
+            } else {
+                for page in first_page..=last_page {
+                    first_chunk.counts[page & (IN_FLIGHT_CHUNK_PAGES - 1)].fetch_sub(1, Ordering::Release);
+                }
+                first_chunk.total.fetch_sub(1, Ordering::Release);
+            }
+        }
+        self.total.fetch_sub(1, Ordering::Release);
+    }
+
+    fn query(&self, at: usize, len: usize) -> InFlightQuery {
+        if self.overflow_reads.load(Ordering::Acquire) != 0 {
+            return InFlightQuery::Maybe;
+        }
+        if self.total.load(Ordering::Acquire) == 0 {
+            return InFlightQuery::None;
+        }
+        let end = at.saturating_add(len.max(1));
+        let (first_page, last_page) = Self::page_span(at, len);
+        let first_chunk_key = (first_page >> IN_FLIGHT_CHUNK_SHIFT) as u64;
+        let last_chunk_key = (last_page >> IN_FLIGHT_CHUNK_SHIFT) as u64;
+        let mut maybe = false;
+        for chunk_key in first_chunk_key..=last_chunk_key {
+            let Some(chunk) = self.get_chunk(chunk_key) else {
+                continue;
+            };
+            if chunk.total.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let chunk_start = (chunk_key as usize) << IN_FLIGHT_CHUNK_SHIFT;
+            let start_page = first_page.max(chunk_start);
+            let end_page = last_page.min(chunk_start + IN_FLIGHT_CHUNK_PAGES - 1);
+            for page in start_page..=end_page {
+                if chunk.counts[page & (IN_FLIGHT_CHUNK_PAGES - 1)].load(Ordering::Acquire) != 0 {
+                    let page_start = page << IN_FLIGHT_PAGE_SHIFT;
+                    if page_start >= at
+                        && page_start
+                            .checked_add(IN_FLIGHT_PAGE_SIZE)
+                            .is_some_and(|page_end| page_end <= end)
+                    {
+                        return InFlightQuery::Definite;
+                    }
+                    maybe = true;
+                }
+            }
+        }
+        if maybe {
+            InFlightQuery::Maybe
+        } else {
+            InFlightQuery::None
+        }
+    }
+}
+
+struct InFlightGuard {
+    tracker: Arc<InFlightDestinations>,
+    at: usize,
+    len: usize,
+    overflow: bool,
+    active: AtomicBool,
+}
+
+impl InFlightGuard {
+    fn new(tracker: &Arc<InFlightDestinations>, at: usize, len: usize) -> Self {
+        let overflow = tracker.add(at, len);
+        Self {
+            tracker: Arc::clone(tracker),
+            at,
+            len,
+            overflow,
+            active: AtomicBool::new(true),
+        }
+    }
+
+    fn release(&self) {
+        if self.active.swap(false, Ordering::AcqRel) {
+            self.tracker.remove(self.at, self.len, self.overflow);
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if *self.active.get_mut() {
+            self.tracker.remove(self.at, self.len, self.overflow);
+        }
+    }
 }
 
 /// Priority weights per class (low, normal, high and real-time), as the
@@ -627,6 +900,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
+                in_flight: Arc::new(InFlightDestinations::new()),
             })
         })
         .as_ref()?;
@@ -863,7 +1137,10 @@ impl Lanes {
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
+            job.request.release_in_flight();
             lane.flush();
+        } else {
+            job.request.release_in_flight();
         }
     }
 
@@ -981,6 +1258,7 @@ fn close_lane(id: u64) {
     lane.closed = true;
     for command in lane.unsubmitted.drain(..) {
         if let Command::Read(r, into) = command {
+            r.release_in_flight();
             destinations.remove(r.address_destination());
             dropped_requests.push(r);
             if let Some(into) = into {
@@ -989,6 +1267,7 @@ fn close_lane(id: u64) {
         }
     }
     for (_, r, _, into) in lane.reads.drain(..) {
+        r.release_in_flight();
         destinations.remove(r.address_destination());
         dropped_requests.push(r);
         if let Some(into) = into {
@@ -1054,6 +1333,7 @@ impl Request {
 /// request is still queued or running (larp #5461).
 struct QueuedRequest {
     request: Request,
+    in_flight: Option<InFlightGuard>,
 }
 
 impl QueuedRequest {
@@ -1061,7 +1341,21 @@ impl QueuedRequest {
         if let Some(file) = request.file_source() {
             add_ref_instance(file);
         }
-        Self { request }
+        Self { request, in_flight: None }
+    }
+
+    fn track_in_flight(&mut self, tracker: &Arc<InFlightDestinations>) {
+        if self.in_flight.is_none()
+            && let Some((at, len)) = self.request.address_destination()
+        {
+            self.in_flight = Some(InFlightGuard::new(tracker, at, len));
+        }
+    }
+
+    fn release_in_flight(&self) {
+        if let Some(guard) = &self.in_flight {
+            guard.release();
+        }
     }
 
     /// Releases the held file reference early (outside the scheduler lock and
@@ -1076,6 +1370,7 @@ impl QueuedRequest {
 
 impl Drop for QueuedRequest {
     fn drop(&mut self) {
+        self.release_in_flight();
         self.release_file();
     }
 }
@@ -1096,7 +1391,17 @@ pub fn destination_in_flight(at: usize, len: usize) -> bool {
     let Some(scheduler) = scheduler() else {
         return false;
     };
-    scheduler.lock().destinations.meets(at, len)
+    scheduler.destination_in_flight(at, len)
+}
+
+impl Scheduler {
+    fn destination_in_flight(&self, at: usize, len: usize) -> bool {
+        match self.in_flight.query(at, len) {
+            InFlightQuery::None => false,
+            InFlightQuery::Definite => true,
+            InFlightQuery::Maybe => self.lock().destinations.meets(at, len),
+        }
+    }
 }
 
 // Request options.
@@ -1202,7 +1507,7 @@ extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
 /// A queue submits on its own only when it is full and the title could
 /// otherwise wait for room forever (never with the title's batches, which
 /// fit).
-fn queue(this: QueueRef, command: Command) {
+fn queue(this: QueueRef, mut command: Command) {
     // SAFETY: a queue we created and the title still holds.
     let id = unsafe { &*this }.state.id;
     let Some(scheduler) = scheduler() else {
@@ -1238,7 +1543,10 @@ fn queue(this: QueueRef, command: Command) {
         drop_unrun(command);
         return;
     };
-    if let Command::Read(r, _) = &command { destinations.add(r.address_destination()); }
+    if let Command::Read(ref mut r, _) = command {
+        r.track_in_flight(&scheduler.in_flight);
+        destinations.add(r.address_destination());
+    }
     lane.unsubmitted.push(command);
 }
 
@@ -2434,5 +2742,73 @@ mod queue_tests {
             .expect("small stream resumes once oversized finishes");
         assert_eq!(resumed.lane, 2);
         lanes.finish(&resumed, Ok(()));
+    }
+
+    #[test]
+    fn aligned_destination_in_flight_is_lock_free_and_exact() {
+        let mut lanes = test_lanes(STAGING);
+        lanes.lanes.insert(1, Lane::new(0, 16));
+        let scheduler = Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            in_flight: Arc::new(InFlightDestinations::new()),
+        };
+        let enqueue_local = |at: usize, len: u32, options: u64| {
+            let request = Request {
+                destination: at as *mut c_void,
+                destination_size: len,
+                ..test_req(len, options)
+            };
+            let mut r = QueuedRequest::new(request);
+            let mut l = scheduler.lock();
+            r.track_in_flight(&scheduler.in_flight);
+            l.destinations.add(r.address_destination());
+            l.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(r, None));
+        };
+
+        // Cross-chunk read (0x03ff_8000..0x0400_8000), PAGE_DESTINATION read, and overlapping read.
+        enqueue_local(0x03ff_8000, 0x1_0000, 0);
+        enqueue_local(0x0500_0000, 0x1_0000, PAGE_DESTINATION);
+        enqueue_local(0x03ff_0100, 0x200, 0);
+
+        // Hold scheduler.lanes while another thread queries 64 KiB-aligned pager ranges:
+        // both hits and misses must complete without blocking on scheduler.lanes.
+        std::thread::scope(|scope| {
+            let _lanes = scheduler.lock();
+            let s = &scheduler;
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                assert!(s.destination_in_flight(0x03ff_0000, 0x1_0000));
+                assert!(s.destination_in_flight(0x0400_0000, 0x1_0000));
+                assert!(s.destination_in_flight(0x03fe_0000, 0x4_0000));
+                assert!(!s.destination_in_flight(0x03fe_0000, 0x1_0000));
+                assert!(!s.destination_in_flight(0x0401_0000, 0x1_0000));
+                assert!(!s.destination_in_flight(0x0500_0000, 0x1_0000));
+                tx.send(()).unwrap();
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("64 KiB-aligned destination_in_flight must not block on scheduler lock");
+        });
+
+        // Sub-64 KiB unaligned queries stay byte-exact via fallback on active boundary pages.
+        assert!(scheduler.destination_in_flight(0x03ff_8000, 1));
+        assert!(!scheduler.destination_in_flight(0x03ff_7fff, 1));
+        assert!(scheduler.destination_in_flight(0x0400_7fff, 1));
+        assert!(!scheduler.destination_in_flight(0x0400_8000, 1));
+
+        // Submit and finish jobs; verify reference counts return cleanly to zero.
+        let (first, page_dst, second) = {
+            let mut l = scheduler.lock();
+            l.submit(1);
+            (l.start().unwrap(), l.start().unwrap(), l.start().unwrap())
+        };
+        scheduler.lock().finish(&first, Ok(()));
+        scheduler.lock().finish(&page_dst, Ok(()));
+        assert!(scheduler.destination_in_flight(0x03ff_0000, 0x1_0000));
+        assert!(!scheduler.destination_in_flight(0x0400_0000, 0x1_0000));
+        scheduler.lock().finish(&second, Ok(()));
+        assert!(!scheduler.destination_in_flight(0x03ff_0000, 0x1_0000));
+        assert_eq!(scheduler.in_flight.total.load(Ordering::Acquire), 0);
     }
 }

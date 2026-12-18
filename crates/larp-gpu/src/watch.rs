@@ -1688,8 +1688,9 @@ pub(crate) fn locks_state() -> (bool, bool, String) {
     match SPANS.try_lock() {
         Ok(s) => {
             text += &format!(
-                "reads in place {} (first {:x?}), changes of mapping {:x?}, threads waiting {}",
+                "reads in place {} (+{} in threads' slots; first {:x?}), changes of mapping {:x?}, threads waiting {}",
                 s.reads.len(),
+                own_reads_count(),
                 s.reads.iter().take(6).collect::<Vec<_>>(),
                 s.changes.iter().take(6).collect::<Vec<_>>(),
                 s.waiting
@@ -2594,6 +2595,114 @@ fn spans() -> std::sync::MutexGuard<'static, Spans> {
     SPANS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// Reads in place without the spans' lock (`skuza-oss/vodka#3431`).
+const OWN_SLOTS: usize = 64;
+
+#[repr(align(128))]
+struct OwnSlot {
+    at: AtomicUsize,
+    end: AtomicUsize,
+    taken: AtomicBool,
+    orphan: AtomicBool,
+    #[cfg(test)]
+    reads: AtomicU64,
+}
+
+static OWN: [OwnSlot; OWN_SLOTS] = [const {
+    OwnSlot {
+        at: AtomicUsize::new(0),
+        end: AtomicUsize::new(0),
+        taken: AtomicBool::new(false),
+        orphan: AtomicBool::new(false),
+        #[cfg(test)]
+        reads: AtomicU64::new(0),
+    }
+}; OWN_SLOTS];
+
+static CHANGES_LIVE: AtomicUsize = AtomicUsize::new(0);
+
+struct SlotOwner(Option<&'static OwnSlot>);
+
+impl Drop for SlotOwner {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            free_or_orphan(slot);
+        }
+    }
+}
+
+fn free_or_orphan(slot: &OwnSlot) {
+    if slot.end.load(Ordering::SeqCst) != 0 {
+        slot.orphan.store(true, Ordering::Relaxed);
+    } else {
+        slot.taken.store(false, Ordering::Release);
+    }
+}
+
+thread_local! {
+    static MY_SLOT: std::cell::OnceCell<SlotOwner> = const { std::cell::OnceCell::new() };
+}
+
+fn take_own_slot() -> Option<&'static OwnSlot> {
+    OWN.iter().find(|s| {
+        !s.taken.load(Ordering::Relaxed)
+            && s.taken.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok()
+    })
+}
+
+fn own_slot() -> Option<&'static OwnSlot> {
+    MY_SLOT.try_with(|m| m.get_or_init(|| SlotOwner(take_own_slot())).0).ok().flatten()
+}
+
+fn read_own(at: usize, end: usize) -> Option<&'static OwnSlot> {
+    if end <= at || CHANGES_LIVE.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    let slot = own_slot()?;
+    if slot.end.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
+    publish_own(slot, at, end)
+}
+
+fn publish_own(slot: &'static OwnSlot, at: usize, end: usize) -> Option<&'static OwnSlot> {
+    slot.at.store(at, Ordering::Relaxed);
+    slot.end.store(end, Ordering::SeqCst);
+    if CHANGES_LIVE.load(Ordering::SeqCst) == 0 {
+        #[cfg(test)]
+        slot.reads.fetch_add(1, Ordering::Relaxed);
+        return Some(slot);
+    }
+    end_own(slot);
+    None
+}
+
+#[cfg(test)]
+fn own_taken() -> u64 {
+    OWN.iter().map(|s| s.reads.load(Ordering::Relaxed)).sum()
+}
+
+fn end_own(slot: &OwnSlot) {
+    slot.end.store(0, Ordering::SeqCst);
+    if CHANGES_LIVE.load(Ordering::SeqCst) != 0 {
+        let s = spans();
+        if s.waiting > 0 {
+            SPANS_LEFT.notify_all();
+        }
+    }
+}
+
+fn own_reads_meet(at: usize, end: usize) -> bool {
+    OWN.iter().any(|s| {
+        let e = s.end.load(Ordering::SeqCst);
+        e != 0 && meet(s.at.load(Ordering::Relaxed), e, at, end)
+    })
+}
+
+fn own_reads_count() -> usize {
+    OWN.iter().filter(|s| s.end.load(Ordering::Relaxed) != 0).count()
+}
+
 /// Waits until a read or a change ends (`what`: a read waiting, or a
 /// change, at `at`, for [`crate::stall`]).
 fn spans_wait(
@@ -2630,6 +2739,7 @@ impl Drop for Span {
         let mut s = spans();
         if self.1 {
             s.changes.retain(|c| c.0 != self.0);
+            CHANGES_LIVE.fetch_sub(1, Ordering::SeqCst);
         } else if let Some(i) = s.reads.iter().position(|r| r.0 == self.0) {
             s.reads.swap_remove(i);
         }
@@ -2810,7 +2920,9 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
         s.next += 1;
         let id = s.next;
         s.changes.push((id, at, end, false));
+        CHANGES_LIVE.fetch_add(1, Ordering::SeqCst);
         while s.reads.iter().any(|r| meet(r.1, r.2, at, end))
+            || own_reads_meet(at, end)
             || s.changes.iter().any(|c| c.3 && meet(c.1, c.2, at, end))
         {
             s = spans_wait(s, crate::stall::Doing::ChangeWait, at);
@@ -2829,7 +2941,25 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Span);
+/// Not `Send`: a read in a thread's slot ends on that thread, so that the
+/// thread's end cannot free the slot under it.
+pub struct Reading(#[allow(dead_code)] Held, std::marker::PhantomData<*const ()>);
+
+enum Held {
+    Listed(#[allow(dead_code)] Span),
+    Own(&'static OwnSlot),
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Held::Own(slot) = self {
+            end_own(slot);
+            if slot.orphan.swap(false, Ordering::Relaxed) {
+                slot.taken.store(false, Ordering::Release);
+            }
+        }
+    }
+}
 
 /// For reading title memory `[at, at + len)` in place: until what it
 /// returns is dropped, the runtime changes no mapping of those bytes, so
@@ -2837,11 +2967,14 @@ pub struct Reading(#[allow(dead_code)] Span);
 /// nor held across anything that maps title memory.
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
+    if let Some(slot) = read_own(at, end) {
+        return Reading(Held::Own(slot), std::marker::PhantomData);
+    }
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(s.read(at, end))
+    Reading(Held::Listed(s.read(at, end)), std::marker::PhantomData)
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -2849,11 +2982,18 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 /// that has another way to read and would rather not wait.
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
     let end = at.saturating_add(len);
+    if let Some(slot) = read_own(at, end) {
+        return Some(Reading(Held::Own(slot), std::marker::PhantomData));
+    }
+    read_listed_now(at, end)
+}
+
+fn read_listed_now(at: usize, end: usize) -> Option<Reading> {
     let mut s = spans();
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(s.read(at, end)))
+    Some(Reading(Held::Listed(s.read(at, end)), std::marker::PhantomData))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -3948,5 +4088,137 @@ mod watch_tests {
             AHEAD_ACTIVE.store(prev.3, Ordering::Release);
         }
         journal_clear_range(first, last);
+    }
+}
+
+#[cfg(test)]
+mod own_read_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
+    use std::time::Duration;
+
+    const BASE: usize = 0x7a5a_0000_0000;
+
+    const _: fn() = || {
+        trait AmbiguousIfSend<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        let _ = <Reading as AmbiguousIfSend<_>>::some_item;
+    };
+
+    #[test]
+    fn a_slot_outlives_its_thread_while_a_read_in_it_is_live() {
+        let at = BASE + 0x300_0000;
+        let slot = take_own_slot().expect("a free slot");
+        slot.at.store(at, SeqCst);
+        slot.end.store(at + 64, SeqCst);
+        let held = Held::Own(slot);
+        free_or_orphan(slot);
+        assert!(slot.taken.load(SeqCst));
+        assert!(own_reads_meet(at, at + 8));
+        drop(held);
+        assert!(!own_reads_meet(at, at + 8));
+        assert!(!slot.taken.load(SeqCst));
+        assert!(!slot.orphan.load(SeqCst));
+    }
+
+    #[test]
+    fn a_read_in_its_own_slot_holds_off_a_change_over_its_bytes() {
+        let at = BASE;
+        let held = title_memory_reading_now(at, 4096).expect("no change registered");
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let change = scope.spawn(|| {
+                let _c = title_memory_remapping(at + 1024, 4096);
+                done.store(true, SeqCst);
+            });
+            drop(title_memory_remapping(at + 0x10_0000, 4096));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(!done.load(SeqCst));
+            drop(held);
+            change.join().unwrap();
+        });
+        assert!(done.load(SeqCst));
+    }
+
+    #[test]
+    fn a_change_counted_after_the_first_look_still_sends_the_read_to_the_list() {
+        let at = BASE + 0x500_0000;
+        let slot = own_slot().expect("a free slot");
+        let change = title_memory_remapping(at + 0x10_0000, 4096);
+        assert!(publish_own(slot, at, at + 64).is_none());
+        assert_eq!(slot.end.load(SeqCst), 0);
+        drop(change);
+    }
+
+    #[test]
+    fn reads_and_changes_never_overlap_under_contention() {
+        const BLOCKS: usize = 4;
+        const BLOCK: usize = 4096;
+        let at = BASE + 0x400_0000;
+        let readers: [AtomicUsize; BLOCKS] = std::array::from_fn(|_| AtomicUsize::new(0));
+        let changing: [AtomicBool; BLOCKS] = std::array::from_fn(|_| AtomicBool::new(false));
+        let stop = AtomicBool::new(false);
+        let (reads, changes) = (AtomicU64::new(0), AtomicU64::new(0));
+        let own_before = own_taken();
+        std::thread::scope(|scope| {
+            for t in 0..4 {
+                let (readers, changing, stop, reads) = (&readers, &changing, &stop, &reads);
+                scope.spawn(move || {
+                    let mut i = t;
+                    while !stop.load(SeqCst) {
+                        i = (i * 7 + 3) % BLOCKS;
+                        let Some(_r) = (if i % 2 == 0 {
+                            title_memory_reading_now(at + i * BLOCK + 8, 64)
+                        } else {
+                            Some(title_memory_reading(at + i * BLOCK + 8, 64))
+                        }) else {
+                            continue;
+                        };
+                        readers[i].fetch_add(1, SeqCst);
+                        assert!(!changing[i].load(SeqCst));
+                        std::hint::spin_loop();
+                        readers[i].fetch_sub(1, SeqCst);
+                        reads.fetch_add(1, SeqCst);
+                    }
+                });
+            }
+            for t in 0..2 {
+                let (readers, changing, stop, changes) = (&readers, &changing, &stop, &changes);
+                scope.spawn(move || {
+                    let mut i = t;
+                    while !stop.load(SeqCst) {
+                        i = (i + 1) % BLOCKS;
+                        for _ in 0..(i + 1) * 200 {
+                            std::hint::spin_loop();
+                        }
+                        let _c = title_memory_remapping(at + i * BLOCK, BLOCK);
+                        changing[i].store(true, SeqCst);
+                        assert_eq!(readers[i].load(SeqCst), 0);
+                        std::hint::spin_loop();
+                        changing[i].store(false, SeqCst);
+                        changes.fetch_add(1, SeqCst);
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            stop.store(true, SeqCst);
+        });
+        let (r, c, own) = (reads.load(SeqCst), changes.load(SeqCst), own_taken() - own_before);
+        assert!(r > 100 && c > 10);
+        assert!(own > 10 && own < r);
+        assert_eq!(CHANGES_LIVE.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn listed_fallback_still_blocks_on_active_change() {
+        let at = BASE + 0x100_0000;
+        let change = title_memory_remapping(at, 8192);
+        assert!(read_listed_now(at + 4096, 16).is_none());
+        assert!(read_listed_now(at + 0x10_0000, 16).is_some());
+        drop(change);
+        assert!(read_listed_now(at + 4096, 16).is_some());
     }
 }

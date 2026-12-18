@@ -60,9 +60,10 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
-/// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0.
-const SPAN: usize = 64 << 10;
+/// Bytes of a tracking stripe in [`Marks`]: 512 B (128x finer than 64 KiB;
+/// ~5.4 MiB for a 174 MiB fed heap) so adjacent ~140 B constant/transient
+/// ring allocations do not cause false-sharing `CopyPending` fallbacks.
+const SPAN: usize = 512;
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
 /// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
@@ -465,6 +466,22 @@ mod tests {
     fn untouched_stripes_are_written_in_place() {
         assert!(may_write(0, 0, 0, 0));
         assert!(may_write(3, 2, 5, 8));
+    }
+
+    #[test]
+    fn fine_512b_stripes_isolate_adjacent_allocations_and_queued_blocks_overlap() {
+        assert_eq!(SPAN, 512);
+        let m = Marks::new(4 * SPAN);
+        m.sent([(0, (4 * SPAN) as u64)].into_iter(), 1);
+        m.wrote(0, 140, 1);
+        assert_eq!(m.check(0, 140, 1, 2), Verdict::InFlight);
+        assert_eq!(m.check(512, 512 + 140, 1, 2), Verdict::InPlace);
+        m.queued(512, 512 + 140);
+        assert_eq!(m.check(512, 512 + 140, 2, 2), Verdict::CopyPending);
+        assert_eq!(m.check(1024, 1024 + 140, 2, 2), Verdict::InPlace);
+        m.sent([(512, 140)].into_iter(), 3);
+        assert_eq!(m.check(512, 512 + 140, 2, 3), Verdict::CopyPending);
+        assert_eq!(m.check(512, 512 + 140, 3, 3), Verdict::InPlace);
     }
 
     #[test]
