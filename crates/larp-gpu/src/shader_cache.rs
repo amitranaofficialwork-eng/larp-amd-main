@@ -690,9 +690,10 @@ fn cached_outcome(
         ran: AtomicBool::new(false),
     };
     for _ in 0..2 {
-        let bytes = cache
-            .get_or_convert_bytes(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let bytes = match cache.get_or_convert_bytes(&converter, &input) {
+            Ok(bytes) => bytes,
+            Err(e) => return (Err(format!("{e:#}")), false),
+        };
         if let Some(shader) = decode(&bytes) {
             let ran = converter.ran.load(Ordering::Relaxed);
             let (counter, what) = if ran { (&MISSES, "translated and cached") } else { (&HITS, "from the cache") };

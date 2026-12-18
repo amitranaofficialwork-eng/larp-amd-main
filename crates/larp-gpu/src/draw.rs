@@ -7922,7 +7922,7 @@ impl State {
                     Own::None => None,
                     own => Some((own, *word)),
                 };
-                let decoded = state.decode_record_cached(list, snapshot.entries[i]);
+                let decoded = self.decode_record_cached(list, snapshot.entries[i]);
                 let entry = self.list_entry(list, title(k), host, heap_key, staged_region, entry_kind(*e), reads.has(k), kept, decoded);
                 let Some(entry) = entry else {
                     built.made = false;
@@ -7985,7 +7985,7 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            let decoded = self.decode_record_cached(list, snapshot.entries[i]);
+            let decoded = state.decode_record_cached(list, snapshot.entries[i]);
             if let Some(lasts) = state.read_entry(list, staged_region, built.words[k as usize], decoded, entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
