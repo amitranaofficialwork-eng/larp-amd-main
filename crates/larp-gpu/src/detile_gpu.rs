@@ -90,18 +90,29 @@ fn output_buffer_in<T: Clone>(
         return None;
     }
     let mut pool = scratch.lock().unwrap_or_else(|e| e.into_inner());
+    // 1. Pack into the fullest fitting active arena (`strong_count > 1`) so
+    //    concurrent mips share one retire hold and preserve larger tails;
+    //    otherwise reuse the first retired idle arena (`strong_count == 1`).
+    let mut best: Option<(&Arc<Scratch<T>>, u64)> = None;
+    let mut idle: Option<&Arc<Scratch<T>>> = None;
     for arena in &pool.arenas {
-        // The pool is the only owner once all submitted work has retired.
-        // Only this lock can hand out a new reservation on an idle arena.
-        let at = if Arc::strong_count(arena) == 1 {
-            0
-        } else {
-            arena.used.load(Ordering::Relaxed)
-        };
-        if at + len <= SCRATCH_BYTES {
-            arena.used.store(at + len, Ordering::Relaxed);
-            return Some((arena.buffer.clone(), at, arena.clone()));
+        if Arc::strong_count(arena) == 1 {
+            if idle.is_none() {
+                idle = Some(arena);
+            }
+            continue;
         }
+        let at = arena.used.load(Ordering::Relaxed);
+        if at + len <= SCRATCH_BYTES && best.is_none_or(|(_, used)| at > used) {
+            best = Some((arena, at));
+            if at + len == SCRATCH_BYTES {
+                break;
+            }
+        }
+    }
+    if let Some((arena, at)) = best.or_else(|| idle.map(|a| (a, 0))) {
+        arena.used.store(at + len, Ordering::Relaxed);
+        return Some((arena.buffer.clone(), at, arena.clone()));
     }
     if pool.creating || pool.arenas.len() >= SCRATCH_ARENAS {
         return None;
@@ -561,6 +572,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scratch_pool_keeps_a_large_tail_for_the_next_mip() {
+        let pool = Mutex::new(ScratchPool::new());
+        let reserve = |bytes: u64| output_buffer_in(&pool, bytes, Some).unwrap();
+        // Arena A uses 4.5 MiB (3.5 MiB free); Arena B uses 6 MiB (2 MiB free).
+        let a = reserve(9 << 19);
+        let b = reserve(6 << 20);
+        // First-fit would put 2 MiB in Arena A (leaving 1.5 + 2 MiB) and fail 3.5 MiB.
+        let small = reserve(2 << 20);
+        let large = reserve(7 << 19);
+        assert!(Arc::ptr_eq(&small.2, &b.2));
+        assert_eq!(small.1, 6 << 20);
+        assert!(Arc::ptr_eq(&large.2, &a.2));
+        assert_eq!(large.1, 9 << 19);
+        assert_eq!(pool.lock().unwrap().arenas.len(), SCRATCH_ARENAS);
+    }
+
+    #[test]
+    fn scratch_best_fit_concurrent_reservations_are_disjoint() {
+        let pool = Mutex::new(ScratchPool::new());
+        let a = output_buffer_in(&pool, 9 << 19, Some).unwrap();
+        let b = output_buffer_in(&pool, 6 << 20, Some).unwrap();
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        output_buffer_in(&pool, 512 << 10, |_| panic!("no growth")).unwrap()
+                    })
+                })
+                .collect();
+            let mut offsets: Vec<_> = workers
+                .into_iter()
+                .map(|worker| {
+                    let (_, at, held) = worker.join().unwrap();
+                    assert!(Arc::ptr_eq(&held, &b.2));
+                    at
+                })
+                .collect();
+            offsets.sort_unstable();
+            assert_eq!(
+                offsets,
+                [6 << 20, (6 << 20) + (512 << 10), (6 << 20) + (1 << 20), (6 << 20) + (1536 << 10)]
+            );
+        });
+        let large = output_buffer_in(&pool, 7 << 19, |_| panic!("no growth")).unwrap();
+        assert!(Arc::ptr_eq(&large.2, &a.2));
+        assert_eq!(large.1, 9 << 19);
     }
 
     #[test]

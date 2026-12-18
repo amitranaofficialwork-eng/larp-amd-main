@@ -1811,7 +1811,15 @@ impl HostHeap {
     pub(crate) fn remake(&self, index: u32, handle: u64, by: By) {
         #[cfg(feature = "diagnostics")]
         super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.make_from(index, handle, by, true);
+        let _ = self.make_from(index, handle, by, true, None);
+    }
+
+    /// As [`HostHeap::remake`], gated under the slot's making lock on the
+    /// record at `handle` still naming the top-level structure at `title`.
+    pub(crate) fn remake_structure(&self, index: u32, handle: u64, title: u64, by: By) {
+        #[cfg(feature = "diagnostics")]
+        super::RECORDS[super::REMADE].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let _ = self.make_from(index, handle, by, true, Some(title));
     }
 
     /// A sampler's slot shown for a bind (vodka's draw code asks by this name; its skip of the
@@ -1831,7 +1839,7 @@ impl HostHeap {
     /// views are made only for draws ([`By::Draw`]), which also copy their
     /// data: a host copy of a buffer is made on first use.
     pub(crate) fn mirror_by(&self, index: u32, handle: u64, by: By) -> Option<View> {
-        self.make_from(index, handle, by, false)
+        self.make_from(index, handle, by, false, None)
     }
 
     /// [`HostHeap::mirror_by`]; `again`: the record is taken for changed
@@ -1849,7 +1857,14 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
-    fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
+    fn make_from(
+        &self,
+        index: u32,
+        handle: u64,
+        by: By,
+        again: bool,
+        expected_structure: Option<u64>,
+    ) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
         // Diagnostics: the title slots device calls write (they must lie
@@ -1915,6 +1930,11 @@ impl HostHeap {
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        if let Some(expected) = expected_structure
+            && view.as_ref().and_then(super::structure_address) != Some(expected)
+        {
+            return view;
+        }
         // A slot the title freed while it showed a texture of
         // `crate::texevents`' registry keeps showing it until the title's
         // pool has it back, for the lists that may pick it by an index from

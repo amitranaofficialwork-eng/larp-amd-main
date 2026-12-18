@@ -307,6 +307,13 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
 }
 
+/// As [`remake`], only while the record at `handle` still names a structure
+/// view at `title` under the slot's making lock (`crate::rt`), so an older
+/// retirement cannot clobber a buffer or texture view written there since.
+pub(crate) fn remake_structure(handle: u64, title: u64, by: host::By) {
+    with_host_or_pending(handle, |host, index| host.remake_structure(index, handle, title, by));
+}
+
 /// Makes host slots for all `handles` again, preserving order.
 ///
 /// Adjacent duplicates are skipped because repeated remakes of the same handle

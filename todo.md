@@ -13,6 +13,21 @@
 | **CNF-KittyGasm** | `git.gtahub.st/ajcorrea/CNF-larp` | Source mirror | Slab slack, ray-tracing barriers/lifetimes, C++17 DXC toolchain |
 | **larp-amd / LarpCity** | `iceboerg00/larp-amd` (`amd-4.7.3`–`4.7.4`), `larpcity/larp`, `jaxe`, `wizard369op/wizardslop`, `VIrage-bench/VIrage` | `amd-4.7.4` / `v1.4-rc.1` / `VIrage v0.7.0` | RDNA 2 heap/quad workarounds, root SRVs (`#6874`), native `1080p` lines (`#6803`), memory patches, benchmark tracks |
 
+## Pass 14 · `sysOpt.md`-Verified Zero-Regression GPU Scratch, 1440p VRAM Trim & ReBAR Copy-Queue Fast Paths (18 December 2026, `0%` shader rebuild)
+
+- [x] **Pass 14A (completed, `skuza-oss/vodka#3680` + `#3688`, `visual impact: none`, `0%` cache rebuild):**
+  - Switched GPU mip detile scratch reservation (`detile_gpu.rs` `output_buffer_in`) from first-fit to fullest-fitting active arena (`strong_count > 1`) before falling through to retired idle arenas, preserving large contiguous tails across the `8 MiB × 2` scratch pool and preventing mid-burst CPU detile fallbacks.
+  - Added 16-frame `ReleaseWindow` (`>=128 MiB` physical chunk returns via `streamed::released_bytes`) in `mips::Store::trim` so area transitions near/above `Figures::target()` halve the automatic unused (`users == 0`) kept-mip ceiling for 30 frames while leaving explicit `LARP_KEPT_MIPS_MB`, active mips, and `7G` `MANAGED_RESERVE` untouched.
+- [x] **Pass 14B (completed, `skuza-oss/vodka#4176` + `VGLALALA/vodka-rdna#298`, `visual impact: none`, `0%` cache rebuild):**
+  - Extended `shadow::OwnedSend` with destination byte offset `at: u64` (`host.rs` `small_send` & `readback_up_send`) and upgraded `shadow/objdirect.rs` to 4 KiB `blake3` striped dirty-tracking (`LARP_OBJECT_STRIPED`, zero steady-state heap allocations via thread-local `SNAPSHOT` + `STRIPE_PLAN`, RAII `WriteEpoch` `SFENCE` drain) so unchanged 4 KiB pages skip both WC writes and `CopyBufferRegion` copies while busy dirty pages upload sub-ranges only.
+  - Added opt-in `LARP_FIRST_SEND_RETRY=1` (default off, `shadow/first_retry.rs`) to yield the `buffers_mut()` write lock up to 2 times when `OWNED_SENDS` is contended during first uploads.
+- [x] **Pass 14C (completed, `skuza-oss/vodka#4173` gated behind `LARP_HEAP_DIRECT_FAST=1`, `visual impact: none`, `0%` cache rebuild):**
+  - Added opt-in 64-way lock-striped ReBAR WC fast path (`LARP_HEAP_DIRECT_FAST=1`, default off) in `heapfeed/direct.rs` + `heapfeed.rs` (`CARDS_OWN.read()` -> `CUT_GATE.read()` -> ascending `STRIPE_LOCKS` over 512 B marks), while keeping baseline `LARP_HEAP_DIRECT=1` (`LARP_HEAP_DIRECT_FAST` unset) 100% on Pass #6's `idle_for_write` path so verified `6E`/`Final84` behavior cannot regress.
+- [x] **Pass 14D (completed, 1440p long-play `0x887A0006` / `0x67e8aa000` crash hardening, `visual impact: none`, `0%` cache rebuild):**
+  - Deferred `rt::ended` shader-visible heap-slot cleanup behind `host::retire(EndStructureSlots)` and gated RT slot remakes under `made_locks` via `descriptor::remake_structure` (`descriptor.rs`, `descriptor/host.rs`, `rt.rs`) so an ended top-level structure never overwrites an in-flight RT slot or clobbers a slot already reused for a buffer/texture view during area unloads.
+  - Guarded `mips::Store::find` on `s.hosted.ready()` (`mips.rs`) so un-drained `COPY_DEST` textures queued by `Store::enter` or compaction cannot be published early through a fresh mip handle before `Host::mips_send` runs.
+  - Ordered `poolheap::send` tile mappings behind active `COMPUTE` flights (`host.tiles_send(true, ...)`, `poolheap.rs`) so `LARP_ASYNC_COMPUTE=1` flights finish using aliased 64 KiB physical tiles before `small_send` DMA-uploads into newly mapped tiled buffers.
+
 ## Pass 13 · Guaranteed Frametime/FPS & Lock-Free Contention Fast Paths (18 December 2026, `0%` shader rebuild)
 
 - [x] **Step 1 (completed, `skuza-oss/vodka#4111`, regression guard over `#3348`):** Restored `LARP_DEFER_CLOSE` default-on (`true` unless `0`/`false`/`off`/`no`) in `host.rs` + docs while keeping zero-tradeoff `HostList::clean` and `State::reset_clean` fast paths (prevents the `+6.5%` city-route draw-bin regression measured when eager worker close defaulted on).

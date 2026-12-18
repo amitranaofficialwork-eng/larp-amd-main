@@ -783,6 +783,8 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// True while `Feed::pending_small` holds buffered fallback writes.
+static HAS_PENDING_SMALL: AtomicBool = AtomicBool::new(false);
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -878,6 +880,7 @@ impl Feed {
         }
         let Some(heap) = &self.heap else {
             self.pending_small.clear();
+            HAS_PENDING_SMALL.store(false, Ordering::Release);
             self.reset_pending_bounds();
             self.scratch.clear();
             return Ok(());
@@ -918,6 +921,7 @@ impl Feed {
                     retain_unflushed_writes(&mut writes, block.first, block.start);
                     compact_pending_writes(&mut writes, &mut self.scratch);
                     self.pending_small = writes;
+                    HAS_PENDING_SMALL.store(!self.pending_small.is_empty(), Ordering::Release);
                     self.recompute_pending_bounds();
                     blocks.clear();
                     self.coalesced_blocks = blocks;
@@ -925,6 +929,9 @@ impl Feed {
                 }
             };
             let data = piece.data;
+            if self.direct != 0 && direct::fast_wanted() {
+                direct::queued(block.start as usize, block.end as usize);
+            }
             let group = &mut writes[block.first..block.first + block.count];
             if !block.has_overlap {
                 // Non-overlapping writes are already sorted by `w.at`: stream
@@ -964,6 +971,7 @@ impl Feed {
             writes.shrink_to(65536);
         }
         self.pending_small = writes;
+        HAS_PENDING_SMALL.store(false, Ordering::Release);
         self.reset_pending_bounds();
         blocks.clear();
         if blocks.capacity() > 65536 {
@@ -1029,6 +1037,10 @@ impl Feed {
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
+            let at = (from - start) as u64;
+            if self.direct != 0 && direct::fast_wanted() {
+                direct::queued(at as usize, (at + byte_len as u64) as usize);
+            }
             let scratch_off = self.scratch.len();
             self.scratch.resize(scratch_off + byte_len, 0);
             // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
@@ -1037,7 +1049,6 @@ impl Feed {
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
             }
-            let at = (from - start) as u64;
             self.pending_min_at = self.pending_min_at.min(at);
             self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
             self.pending_small.push(SmallWrite {
@@ -1046,6 +1057,7 @@ impl Feed {
                 len: byte_len as u32,
             });
             if self.pending_small.len() == 1 {
+                HAS_PENDING_SMALL.store(true, Ordering::Release);
                 QUEUED.store(true, Ordering::Release);
             }
             return Ok(());
@@ -1075,6 +1087,9 @@ impl Feed {
             Some((last.data + offset as usize) as *mut u8)
         });
         let data = if let Some(data) = extend {
+            if self.direct != 0 {
+                direct::queued(at as usize, (at + len) as usize);
+            }
             data
         } else {
             let piece = self.staging.cut_from(len, made)?;
@@ -1117,6 +1132,23 @@ impl Feed {
         if self.direct == 0 {
             return Ok(false);
         }
+        let dst = (self.direct + (from - start)) as *mut u8;
+        if direct::fast_wanted() {
+            #[cfg(feature = "diagnostics")]
+            let has_model = self.model.is_some();
+            #[cfg(not(feature = "diagnostics"))]
+            let has_model = false;
+            if !has_model {
+                self.flush_pending(made)?;
+                let Some((guards, epoch)) = direct::try_begin_slow(from - start, to - start) else {
+                    return Ok(false);
+                };
+                take(from, dst, to - from);
+                direct::written(epoch, 1);
+                drop(guards);
+                return Ok(true);
+            }
+        }
         // Keep buffered writes batched while the destination is busy.
         if !direct::idle_for_write(to - from) {
             return Ok(false);
@@ -1127,7 +1159,6 @@ impl Feed {
         if !direct::may(from - start, to - start) {
             return Ok(false);
         }
-        let dst = (self.direct + (from - start)) as *mut u8;
         direct::wrote(from - start, to - start);
         // With the check: take into the model first, then the card buffer
         // (write-combined: not read back).
@@ -1844,7 +1875,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         let checking = false;
         if requested && !checking && let Some(mapped) = mapped {
             feed.direct = mapped as usize;
-            direct::start(end - start);
+            direct::start(end - start, mapped as usize);
         }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
@@ -2016,6 +2047,56 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// card's own ranges as they are then. Each range's bytes are taken and
 /// its copy queued in one section of the lock, so a later copy of the same
 /// bytes holds later bytes.
+fn written_direct_fast(address: usize, end: usize, start: usize, stop: usize, event: Event) -> bool {
+    let direct_base = direct::base();
+    if direct_base == 0 || HAS_PENDING_SMALL.load(Ordering::Acquire) {
+        return false;
+    }
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    let (from, to) = (address.max(start), end.min(stop));
+    if from >= to {
+        return true;
+    }
+    let mut pieces: smallvec::SmallVec<[(usize, usize); 4]> = smallvec::SmallVec::new();
+    let cards_own_guard = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+    let skip = cards_own_guard.as_deref().map_or(&[][..], Vec::as_slice);
+    if skip.is_empty() {
+        pieces.push((from, to));
+    } else {
+        pieces.extend(outside(from, to, skip));
+    }
+    if pieces.is_empty() {
+        drop(cards_own_guard);
+        count(REFUSED, 1);
+        count(REFUSED + 1, (to - from) as u64);
+        return true;
+    }
+    let Some((guards, epoch)) = direct::try_begin_fast(&pieces, start) else {
+        return false;
+    };
+    let mut kept = 0usize;
+    for &(a, b) in &pieces {
+        let dst = (direct_base + (a - start)) as *mut u8;
+        let n = b - a;
+        take(a, dst, n);
+        kept += n;
+    }
+    direct::written(epoch, pieces.len());
+    drop(guards);
+    drop(cards_own_guard);
+    count(2 * event as usize, pieces.len() as u64);
+    count(2 * event as usize + 1, kept as u64);
+    let passed = to - from;
+    if kept < passed {
+        count(REFUSED, 1);
+        count(REFUSED + 1, (passed - kept) as u64);
+    }
+    true
+}
+
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -2024,6 +2105,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    if stop != 0 && direct::in_use() && direct::fast_wanted() && written_direct_fast(address, end, start, stop, event) {
         return;
     }
     // `LARP_HEAP_DIRECT`: the feed's lock orders every mark (never the shard path).
@@ -3234,6 +3318,7 @@ pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
         }
     };
     let mut sc = SUBMIT_COALESCE.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_PENDING_SMALL.store(!guard.pending_small.is_empty(), Ordering::Release);
     QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
     std::mem::swap(&mut queued, &mut guard.queued);
     take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));

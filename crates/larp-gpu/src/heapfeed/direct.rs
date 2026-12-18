@@ -58,12 +58,74 @@
 //! architectures keep the `SeqCst` fence.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{
+    AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 
 /// Bytes of a tracking stripe in [`Marks`]: 512 B (128x finer than 64 KiB;
 /// ~5.4 MiB for a 174 MiB fed heap) so adjacent ~140 B constant/transient
 /// ring allocations do not cause false-sharing `CopyPending` fallbacks.
 const SPAN: usize = 512;
+
+/// Bytes per lock bucket for [`STRIPE_LOCKS`] (`LARP_HEAP_DIRECT_FAST=1`).
+const LOCK_SPAN: usize = 64 << 10;
+const STRIPE_LOCK_COUNT: usize = 64;
+
+#[repr(align(64))]
+struct StripeLock(std::sync::Mutex<()>);
+
+static STRIPE_LOCKS: [StripeLock; STRIPE_LOCK_COUNT] =
+    [const { StripeLock(std::sync::Mutex::new(())) }; STRIPE_LOCK_COUNT];
+
+/// Shared-read / exclusive-write gate synchronizing parallel fast-path direct
+/// decisions with `cut_locked` when `LARP_HEAP_DIRECT_FAST=1`.
+/// Lock order DAG: `CARDS_OWN.read()` / `FEED` -> `CUT_GATE` -> `STRIPE_LOCKS[0..63]` (ascending).
+static CUT_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static DIRECT_BASE: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) struct StripeGuards {
+    _guards: smallvec::SmallVec<[std::sync::MutexGuard<'static, ()>; 4]>,
+}
+
+#[inline]
+pub(super) fn stripe_mask(from: usize, to: usize) -> u64 {
+    if from >= to {
+        return 0;
+    }
+    let first = from / LOCK_SPAN;
+    let last = (to - 1) / LOCK_SPAN;
+    if last - first + 1 >= STRIPE_LOCK_COUNT {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    for s in first..=last {
+        mask |= 1u64 << (s & (STRIPE_LOCK_COUNT - 1));
+    }
+    mask
+}
+
+pub(super) fn lock_stripes(mut mask: u64) -> StripeGuards {
+    let mut guards = smallvec::SmallVec::new();
+    while mask != 0 {
+        let bit = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        guards.push(STRIPE_LOCKS[bit].0.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    StripeGuards { _guards: guards }
+}
+
+/// Opt-in parallel 64-way lock-striped ReBAR fast path (`LARP_HEAP_DIRECT_FAST=1`,
+/// default off so baseline `LARP_HEAP_DIRECT=1` keeps Pass #6 `idle_for_write` safety).
+pub(super) fn fast_wanted() -> bool {
+    static FAST: OnceLock<bool> = OnceLock::new();
+    *FAST.get_or_init(|| {
+        std::env::var("LARP_HEAP_DIRECT_FAST").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
+}
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
 /// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
@@ -132,7 +194,7 @@ impl Marks {
         let mut verdict = Verdict::InPlace;
         for s in stripes_of(from, to) {
             let (Some(c), Some(d)) = (self.copy.get(s), self.direct.get(s)) else { return Verdict::CopyPending };
-            let (c, d) = (c.load(Relaxed), d.load(Relaxed));
+            let (c, d) = (c.load(Acquire), d.load(Acquire));
             if !may_write(c, d, finished, cut) {
                 if c > finished {
                     return Verdict::CopyPending;
@@ -148,7 +210,7 @@ impl Marks {
     fn wrote(&self, from: usize, to: usize, cut: u64) {
         for s in stripes_of(from, to) {
             if let Some(d) = self.direct.get(s) {
-                d.fetch_max(cut + 1, Relaxed);
+                d.fetch_max(cut + 1, Release);
             }
         }
     }
@@ -157,7 +219,7 @@ impl Marks {
     fn queued(&self, from: usize, to: usize) {
         for s in stripes_of(from, to) {
             if let Some(c) = self.copy.get(s) {
-                c.store(PENDING, Relaxed);
+                c.store(PENDING, Release);
             }
         }
     }
@@ -169,7 +231,7 @@ impl Marks {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
             for s in stripes_of(at as usize, (at + len) as usize) {
                 if let Some(c) = self.copy.get(s) {
-                    c.store(number, Relaxed);
+                    c.store(number, Release);
                 }
             }
         }
@@ -214,10 +276,101 @@ pub(super) fn in_use() -> bool {
     MARKS.get().is_some()
 }
 
+#[inline]
+pub(super) fn base() -> usize {
+    DIRECT_BASE.load(Acquire)
+}
+
 /// The heap's `heap_len` bytes went up whole by a queued copy (the first
-/// fill): every stripe waits for its cut.
-pub(super) fn start(heap_len: usize) {
+/// fill): every stripe waits for its cut. Publishes `direct_base` only when
+/// `LARP_HEAP_DIRECT_FAST=1` is opted in.
+pub(super) fn start(heap_len: usize, direct_base: usize) {
     let _ = MARKS.set(Marks::new(heap_len));
+    if fast_wanted() {
+        DIRECT_BASE.store(direct_base, Release);
+    }
+}
+
+pub(super) fn try_begin_fast(pieces: &[(usize, usize)], start: usize) -> Option<(StripeGuards, u64)> {
+    let m = MARKS.get()?;
+    let mut mask = 0u64;
+    for &(a, b) in pieces {
+        mask |= stripe_mask(a - start, b - start);
+    }
+    if mask == 0 {
+        return None;
+    }
+    let cut_guard = CUT_GATE.read().unwrap_or_else(|e| e.into_inner());
+    if post_cut() {
+        return None;
+    }
+    let guards = lock_stripes(mask);
+    let finished = crate::host::finished();
+    let cut = CUT.load(Acquire);
+    for &(a, b) in pieces {
+        if m.check(a - start, b - start, finished, cut) != Verdict::InPlace {
+            return None;
+        }
+    }
+    let mut total_bytes = 0u64;
+    for &(a, b) in pieces {
+        m.wrote(a - start, b - start, cut);
+        total_bytes += (b - a) as u64;
+    }
+    if crate::ride::transfers() {
+        crate::ride::add(crate::ride::Metric::DirectWrites, pieces.len() as u64);
+        crate::ride::add(crate::ride::Metric::DirectBytes, total_bytes);
+    }
+    COUNTS[0].fetch_add(pieces.len() as u64, Relaxed);
+    COUNTS[1].fetch_add(total_bytes, Relaxed);
+    let epoch = writing(pieces.len());
+    drop(cut_guard);
+    Some((guards, epoch))
+}
+
+pub(super) fn try_begin_slow(from: usize, to: usize) -> Option<(StripeGuards, u64)> {
+    let m = MARKS.get()?;
+    let cut_guard = CUT_GATE.read().unwrap_or_else(|e| e.into_inner());
+    if post_cut() {
+        COUNTS[4].fetch_add(1, Relaxed);
+        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        return None;
+    }
+    let guards = lock_stripes(stripe_mask(from, to));
+    let finished = crate::host::finished();
+    let cut = CUT.load(Acquire);
+    let verdict = m.check(from, to, finished, cut);
+    let bytes = (to - from) as u64;
+    match verdict {
+        Verdict::InPlace => {
+            m.wrote(from, to, cut);
+            if crate::ride::transfers() {
+                crate::ride::add(crate::ride::Metric::DirectWrites, 1);
+                crate::ride::add(crate::ride::Metric::DirectBytes, bytes);
+            }
+            COUNTS[0].fetch_add(1, Relaxed);
+            COUNTS[1].fetch_add(bytes, Relaxed);
+            let epoch = writing(1);
+            drop(cut_guard);
+            Some((guards, epoch))
+        }
+        Verdict::CopyPending => {
+            if crate::ride::transfers() {
+                crate::ride::add(crate::ride::Metric::DirectPending, 1);
+            }
+            COUNTS[2].fetch_add(1, Relaxed);
+            COUNTS[3].fetch_add(bytes, Relaxed);
+            None
+        }
+        Verdict::InFlight => {
+            if crate::ride::transfers() {
+                crate::ride::add(crate::ride::Metric::DirectBusy, 1);
+            }
+            COUNTS[4].fetch_add(1, Relaxed);
+            COUNTS[5].fetch_add(bytes, Relaxed);
+            None
+        }
+    }
 }
 
 /// Whether a cut submission has not been handed to the card yet (P0,
@@ -291,6 +444,7 @@ pub(super) fn wrote(from: usize, to: usize) {
 /// Heap offsets `[from, to)` were queued for a copy. Under the feed's lock.
 pub(super) fn queued(from: usize, to: usize) {
     if let Some(m) = MARKS.get() {
+        let _guards = fast_wanted().then(|| lock_stripes(stripe_mask(from, to)));
         m.queued(from, to);
     }
 }
@@ -306,7 +460,7 @@ pub(super) fn sent(ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
 /// `n` writes in place decided under the feed's lock (held): counted until
 /// their bytes are written ([`written`]); the epoch to give it.
 pub(super) fn writing(n: usize) -> u64 {
-    let epoch = EPOCH.load(Relaxed);
+    let epoch = EPOCH.load(Acquire);
     WRITING[(epoch & 1) as usize].fetch_add(n as u64, Release);
     epoch
 }
@@ -335,13 +489,14 @@ pub(super) fn written(epoch: u64, n: usize) {
 /// is first seen by the next one. The epoch whose writes the cut waits for
 /// ([`wait_written`]).
 pub(super) fn cut_locked(number: u64) -> u64 {
-    CUT.fetch_max(number, Relaxed);
-    EPOCH.fetch_add(1, Relaxed)
+    let _cut = fast_wanted().then(|| CUT_GATE.write().unwrap_or_else(|e| e.into_inner()));
+    CUT.fetch_max(number, Release);
+    EPOCH.fetch_add(1, AcqRel)
 }
 
 /// The newest host submission past its cut ([`cut_locked`]).
 pub(super) fn cut_now() -> u64 {
-    CUT.load(Relaxed)
+    CUT.load(Acquire)
 }
 
 /// Submission `number`'s lists were handed to the card: from here on a write
@@ -349,7 +504,7 @@ pub(super) fn cut_now() -> u64 {
 /// window closes. Fired on every path past the cut (a guard in
 /// `Host::submit`); `fetch_max` so a stale fire can never move it back.
 pub(super) fn executed(number: u64) {
-    EXECUTED.fetch_max(number, Relaxed);
+    EXECUTED.fetch_max(number, Release);
 }
 
 /// The cut's second epoch bump, for object-direct closes: call while holding
@@ -358,7 +513,7 @@ pub(super) fn executed(number: u64) {
 /// the cut waits for or enters the next one (decided after the cut, hence
 /// covered by the [`post_cut`] gate). Returns the waited epoch.
 pub(super) fn bump_epoch_locked() -> u64 {
-    EPOCH.fetch_add(1, Relaxed)
+    EPOCH.fetch_add(1, AcqRel)
 }
 
 /// The card-buffer memcpy order of writes decided in place (P1, #5707):
@@ -466,6 +621,50 @@ mod tests {
     fn untouched_stripes_are_written_in_place() {
         assert!(may_write(0, 0, 0, 0));
         assert!(may_write(3, 2, 5, 8));
+    }
+
+    #[test]
+    fn stripe_mask_and_lock_stripes_allow_disjoint_and_serialize_overlap() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering::AcqRel};
+        assert_eq!(super::stripe_mask(0, 0), 0);
+        assert_eq!(super::stripe_mask(0, 1), 1u64 << 0);
+        assert_eq!(
+            super::stripe_mask(super::LOCK_SPAN - 4, super::LOCK_SPAN + 4),
+            (1u64 << 0) | (1u64 << 1)
+        );
+        assert_eq!(super::stripe_mask(0, 64 * super::LOCK_SPAN), u64::MAX);
+
+        let barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            let t0 = s.spawn(|| {
+                let _g = super::lock_stripes(super::stripe_mask(0, 64));
+                barrier.wait();
+            });
+            let t1 = s.spawn(|| {
+                let _g = super::lock_stripes(super::stripe_mask(super::LOCK_SPAN, super::LOCK_SPAN + 64));
+                barrier.wait();
+            });
+            t0.join().unwrap();
+            t1.join().unwrap();
+        });
+
+        let active = AtomicUsize::new(0);
+        let mask_a = super::stripe_mask(0, 2 * super::LOCK_SPAN);
+        let mask_b = super::stripe_mask(super::LOCK_SPAN, 3 * super::LOCK_SPAN);
+        std::thread::scope(|s| {
+            for mask in [mask_a, mask_b] {
+                let active = &active;
+                s.spawn(move || {
+                    for _ in 0..200 {
+                        let _g = super::lock_stripes(mask);
+                        assert_eq!(active.fetch_add(1, AcqRel), 0);
+                        std::thread::yield_now();
+                        assert_eq!(active.fetch_sub(1, AcqRel), 1);
+                    }
+                });
+            }
+        });
     }
 
     #[test]

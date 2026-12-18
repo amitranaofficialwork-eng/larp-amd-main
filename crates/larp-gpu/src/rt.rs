@@ -1461,27 +1461,21 @@ fn end_at(at: u64) {
     ended(at, gone);
 }
 
-/// The structure at `at`, taken out of the map, ends: the heap slots that show it stop, and the
-/// diagnostics' records of it. Dropped here, with no lock of this module held: its buffer, and
-/// its range of a [`Slab`], live on while a top level or a list holds them.
+/// The structure at `at`, taken out of the map, ends: its `built` entry leaves now so no new
+/// slot shows it, while heap slots already showing it wait for running submissions via
+/// [`EndStructureSlots`] before remaking to the empty top level, and never clobber a slot the
+/// title rewrote with a buffer or texture view meanwhile.
 fn ended(at: u64, gone: Option<Structure>) {
-    // The heap slots that show it are remade now (to the empty top level), so
-    // no stale top-level view survives until a later title descriptor write.
-    let remakes: Vec<u64> = {
-        let mut handles = Vec::new();
-        if let Some(s) = heap_slots().as_mut() {
-            if let Some(old) = s.built.remove(&at) {
-                crate::host::retire(old);
-            }
-            for (handle, old) in take_stale_slot_views(&mut s.by_handle, at) {
-                handles.push(handle);
-                crate::host::retire(old);
-            }
+    let defer_slots = if let Some(s) = heap_slots().as_mut() {
+        if let Some(old) = s.built.remove(&at) {
+            crate::host::retire(old);
         }
-        handles
+        s.by_handle.values().any(|(title, _)| *title == at)
+    } else {
+        false
     };
-    for handle in remakes {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+    if defer_slots {
+        crate::host::retire(EndStructureSlots { at });
     }
     #[cfg(feature = "diagnostics")]
     {
@@ -2272,7 +2266,56 @@ impl Drop for Remake {
             }
         }
         for handle in now {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+            crate::descriptor::remake_structure(handle, self.dest, crate::descriptor::host::By::Write);
+        }
+    }
+}
+
+/// Dropped once submissions running when the structure at `at` ended have finished: slots the
+/// title has since overwritten leave the registry untouched, while slots still naming `at`
+/// (with no newer build published there) are remade to the empty top level.
+struct EndStructureSlots {
+    at: u64,
+}
+
+impl Drop for EndStructureSlots {
+    fn drop(&mut self) {
+        let handles: Vec<u64> = heap_slots()
+            .as_ref()
+            .map(|s| {
+                s.by_handle
+                    .iter()
+                    .filter(|(_, (title, _))| *title == self.at)
+                    .map(|(&h, _)| h)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if handles.is_empty() {
+            return;
+        }
+        let stale: Vec<u64> = handles
+            .into_iter()
+            .filter(|&h| crate::descriptor::structure_view_at(h) != Some(self.at))
+            .collect();
+        let remakes: Vec<u64> = {
+            let mut remakes = Vec::new();
+            if let Some(s) = heap_slots().as_mut() {
+                for h in &stale {
+                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                        crate::host::retire(old);
+                    }
+                }
+                if !s.built.contains_key(&self.at) {
+                    for (handle, old) in take_stale_slot_views(&mut s.by_handle, self.at) {
+                        remakes.push(handle);
+                        crate::host::retire(old);
+                    }
+                }
+            }
+            remakes
+        };
+        for handle in remakes {
+            crate::descriptor::remake_structure(handle, self.at, crate::descriptor::host::By::Write);
         }
     }
 }
@@ -2299,7 +2342,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         .filter(|&&(h, t)| crate::descriptor::structure_view_at(h) != Some(t))
         .map(|&(h, _)| h)
         .collect();
-    let unmade: Vec<u64> = {
+    let unmade: Vec<(u64, u64)> = {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
         for h in &stale {
@@ -2307,10 +2350,10 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
                 crate::host::retire(old);
             }
         }
-        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, _)| h).collect()
+        s.by_handle.iter().filter(|(_, (_, now))| now.is_none()).map(|(&h, &(t, _))| (h, t)).collect()
     };
-    for handle in unmade {
-        crate::descriptor::remake(handle, crate::descriptor::host::By::Write);
+    for (handle, title) in unmade {
+        crate::descriptor::remake_structure(handle, title, crate::descriptor::host::By::Write);
     }
     let mut titles: Vec<u64> = Vec::new();
     let mut shown = 0usize;

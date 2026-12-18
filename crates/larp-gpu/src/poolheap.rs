@@ -487,7 +487,11 @@ pub(crate) fn send(host: &crate::host::Host) {
     if mappings.is_empty() {
         return;
     }
-    host.tiles_send(false, |queue| {
+    // Order graphics (and `tiles_fence` below) behind active compute flights
+    // too when `LARP_ASYNC_COMPUTE=1`, since aliased 64 KiB physical tiles may
+    // still be read or written by an in-flight compute submission before the
+    // copy queue uploads into the newly mapped tiled resource.
+    host.tiles_send(true, |queue| {
         for m in &mappings {
             let first = [D3D12_TILED_RESOURCE_COORDINATE::default()];
             let size = [D3D12_TILE_REGION_SIZE { NumTiles: m.tiles, UseBox: false.into(), ..Default::default() }];

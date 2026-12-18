@@ -145,7 +145,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SUBRENDER_WORKERS",
     "LARP_ASYNC_COMPUTE",
     "LARP_HEAP_DIRECT",
+    "LARP_HEAP_DIRECT_FAST",
     "LARP_OBJECT_DIRECT",
+    "LARP_OBJECT_STRIPED",
+    "LARP_FIRST_SEND_RETRY",
     "LARP_BARRIER_MERGE",
     "LARP_SHED_DXIL",
     "LARP_COMPACT_TEXTURES",
@@ -753,6 +756,7 @@ mod tests {
             "LARP_TRIM_LIST_BUFFERS", "LARP_DSTORAGE_STORE_ZLIB", "LARP_DSTORAGE_ZLIB_CAP_MB", "LARP_INFLATE",
             "LARP_DSTORAGE_CACHE_CHECK", "LARP_SLOT_PACE", "LARP_DEFER_CLOSE", "LARP_LAZY_PIPELINES",
             "LARP_LAZY_ONLY", "LARP_STARTUP_PRETRANSLATE", "LARP_MIP_BURST", "LARP_MIP_REUSE",
+            "LARP_OBJECT_STRIPED", "LARP_FIRST_SEND_RETRY", "LARP_HEAP_DIRECT_FAST",
         ] {
             let entries = with(key).unwrap_or_else(|| panic!("{key} invalidated the manifest"));
             assert_eq!(entries.get(&name(1)), Some(&name(2)));

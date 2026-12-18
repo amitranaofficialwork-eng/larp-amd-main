@@ -2801,7 +2801,7 @@ impl Shadow {
             None
         };
         let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map, len as usize))), None),
             None => match crate::ownedslab::shadow_buffer(size, false) {
                 Some((buffer, placed)) => (buffer, None, Some(placed)),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
@@ -4597,12 +4597,13 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
+/// from `offset` in `upload` to byte `at` of `copy` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
+    pub(crate) at: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
@@ -4621,6 +4622,8 @@ struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
 }
+
+pub(crate) mod first_retry;
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
@@ -4676,10 +4679,10 @@ pub(crate) static OWNED_UPLOADS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 
 /// another thread (a cut and a read of title memory), at a copy's first use
 /// only; this copy's own bytes are read with the table let go.
 fn first_sends(
+    mut sends: std::sync::MutexGuard<'static, Sends>,
     len: u64,
     made: &mut Option<crate::staging::Made>,
 ) -> Result<(std::sync::MutexGuard<'static, Sends>, crate::staging::Piece), crate::staging::Want> {
-    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     let piece = sends.staging.cut_from(len, made)?;
     OWNED_WAITING.store(true, Ordering::Release);
     Ok((sends, piece))
@@ -4693,10 +4696,13 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
-    // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
-    // allow it (falls through to the queued upload otherwise).
-    if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
-        return;
+    // `LARP_OBJECT_DIRECT`: striped 4 KiB dirty-tracked upload (skips unchanged
+    // stripes, writes free stripes in place, and queues only busy dirty
+    // sub-ranges), falling back to whole-object mode when `LARP_OBJECT_STRIPED=0`.
+    if matches!(why, Upload::Written) && shadow.object_direct.is_some() {
+        if objdirect::close_striped(shadow) || objdirect::written(shadow) {
+            return;
+        }
     }
     let mut made: Option<crate::staging::Made> = None;
     loop {
@@ -4756,23 +4762,37 @@ fn owned_upload_held(
                 Upload::First => crate::bufobj::Sent::First,
                 Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
             };
-            // Diagnostics builds' check hashes what goes up: read beside,
-            // not from the upload memory (write-combined).
-            #[cfg(feature = "diagnostics")]
-            {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
+            // Serialize with any concurrent direct writer and keep per-stripe
+            // content hashes synchronized for subsequent striped closes.
+            let mut writing = shadow.object_direct.as_deref().map(objdirect::Direct::lock);
+            if let Some(state) = writing.as_deref_mut().filter(|_| objdirect::striped_enabled()) {
+                objdirect::with_snapshot(len as usize, |snap| {
+                    if !crate::host::read_title(shadow.start as *const u8, snap) {
+                        snap.fill(0);
+                    }
+                    into.copy_from_slice(snap);
+                    state.record_full(snap);
+                    crate::bufobj::sent(object, why, snap);
+                });
+            } else {
+                // Diagnostics builds' check hashes what goes up: read beside,
+                // not from the upload memory (write-combined).
+                #[cfg(feature = "diagnostics")]
+                {
+                    let mut beside = vec![0u8; len as usize];
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::bufobj::sent(object, why, &beside);
                 }
-                into.copy_from_slice(&beside);
-                crate::bufobj::sent(object, why, &beside);
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    if !crate::host::read_title(shadow.start as *const u8, into) {
+                        into.fill(0);
+                    }
+                    crate::bufobj::sent(object, why, into);
                 }
-                crate::bufobj::sent(object, why, into);
             }
         }
         None => {
@@ -4796,8 +4816,8 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    objdirect::queued(shadow);
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
+    objdirect::queued(shadow, 0, len);
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4818,7 +4838,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
-        objdirect::taken(&send.copy, number);
+        objdirect::taken(&send.copy, send.at, send.len, number);
     }
     sends
 }
@@ -5480,6 +5500,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
         let mut no_memory = false;
+        let mut first_retries = 0u8;
         // Stored under the write lock, the entry found again.
         loop {
             let mut map = buffers_mut();
@@ -5509,7 +5530,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
             let sends = if first && !no_memory {
-                match first_sends(copy.len, &mut upload) {
+                let Some(guard) = first_retry::acquire(&OWNED_SENDS, first_retries) else {
+                    first_retries += 1;
+                    first_retry::wait(map, &OWNED_SENDS);
+                    continue;
+                };
+                match first_sends(guard, copy.len, &mut upload) {
                     Ok(sends) => Some(sends),
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.

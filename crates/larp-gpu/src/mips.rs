@@ -2133,10 +2133,37 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+// The runtime has no reliable area ID. Use a short window of physical
+// chunk returns, including map releases, to detect large streaming changes.
+#[derive(Default)]
+struct ReleaseWindow {
+    samples: [Option<(u64, usize)>; 16],
+    until: u64,
+}
+
+impl ReleaseWindow {
+    // Maintenance and releases sample only when there is idle data to trim.
+    // Use absolute frame numbers so missing samples never extend a deadline.
+    fn observe(&mut self, frame: u64, total: usize, near_target: bool) -> bool {
+        let slot = frame as usize % self.samples.len();
+        if near_target
+            && self.samples.iter().flatten().any(|&(at, bytes)| {
+                frame.checked_sub(at).is_some_and(|age| age <= 16) && total.wrapping_sub(bytes) >= 128 << 20
+            })
+        {
+            self.until = frame.saturating_add(30);
+            self.samples.fill(None);
+        }
+        self.samples[slot] = Some((frame, total));
+        near_target && frame < self.until
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
+    releases: ReleaseWindow,
     by_name: HashMap<Name, Stored>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
@@ -2170,7 +2197,7 @@ impl Store {
             add(NOT_FOUND, 1);
             return None;
         }
-        if s.hosted.unmade() {
+        if s.hosted.unmade() || !s.hosted.ready() {
             add(NOT_FOUND, 1);
             return None;
         }
@@ -2254,7 +2281,19 @@ impl Store {
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit_with_room(f.target(), f.used, kept_cap());
+        let cap = kept_cap();
+        self.limit = kept_limit_with_room(f.target(), f.used, cap);
+        // Keep explicit limits intact. Only zero-user entries can be
+        // retired by trim_to_limit, using the existing oldest-first path.
+        if cap.is_none()
+            && self.releases.observe(
+                frame,
+                crate::streamed::released_bytes(),
+                f.budget != 0 && f.used.saturating_add(f.reserve()) >= f.target(),
+            )
+        {
+            self.limit /= 2;
+        }
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -4148,9 +4187,42 @@ mod row_tests {
 #[cfg(test)]
 mod kept_limit_tests {
     use super::{
-        PieceMasks, compaction_pressure, kept_limit, kept_limit_with_room, level_mask, mark_pieces, missing_in_range,
-        retained_levels,
+        PieceMasks, ReleaseWindow, compaction_pressure, kept_limit, kept_limit_with_room, level_mask, mark_pieces,
+        missing_in_range, retained_levels,
     };
+
+    #[test]
+    fn release_burst_needs_recent_samples_and_pressure_and_expires() {
+        let mut window = ReleaseWindow::default();
+        let burst = 128 << 20;
+        assert!(!window.observe(1, 0, true));
+        assert!(!window.observe(18, burst, true));
+        assert!(!window.observe(19, 2 * burst - 1, true));
+        assert!(!window.observe(20, 2 * burst, false));
+        assert!(window.observe(21, 2 * burst, true));
+        assert!(!window.observe(22, 2 * burst, false));
+        assert!(window.observe(50, 2 * burst, true));
+        assert!(!window.observe(51, 2 * burst, true));
+    }
+
+    #[test]
+    fn release_windows_expire_by_frame_number_even_when_no_textures_are_kept() {
+        let mut window = ReleaseWindow::default();
+        let burst = 128 << 20;
+        assert!(!window.observe(100, 0, true));
+        assert!(window.observe(116, burst, true));
+        assert!(!window.observe(146, burst, true));
+        assert!(!window.observe(200, 2 * burst, true));
+        assert!(window.observe(201, 3 * burst, true));
+    }
+
+    #[test]
+    fn release_counter_wrap_preserves_the_threshold() {
+        let mut window = ReleaseWindow::default();
+        assert!(!window.observe(2, usize::MAX - 3, true));
+        assert!(!window.observe(3, 0, true));
+        assert!(window.observe(18, (128 << 20) - 4, true));
+    }
 
     #[test]
     fn completion_masks_count_each_requested_piece_once() {
@@ -4468,5 +4540,22 @@ mod read_pool_tests {
         assert_eq!(b2, 4 << 20);
         assert_eq!(published_small, vec![0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(d2.into_iter().map(|(id, _)| id).collect::<Vec<_>>(), vec![8, 9]);
+    }
+
+    #[test]
+    fn store_find_skips_undrained_texture_until_ready() {
+        let desc = [0u32; 14];
+        let (_, hosted) = crate::texevents::Hosted::test_shape_and_hosted(desc);
+        let name = super::Name { path: 7, index: 3, first: 0 };
+        let mut store = super::Store::default();
+        assert!(store.enter(name, desc, &hosted, None));
+
+        // Before the first drain (`ready() == false`), a second handle must not
+        // publish `hosted` from the store while it is still in `COPY_DEST`.
+        assert!(store.find(name, &desc, 0x1000).is_none());
+
+        hosted.set_sent(1);
+        let found = store.find(name, &desc, 0x1000);
+        assert!(found.is_some_and(|(h, _)| std::sync::Arc::ptr_eq(&h, &hosted)));
     }
 }
