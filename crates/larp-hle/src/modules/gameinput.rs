@@ -545,11 +545,13 @@ fn menu_poll_state(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> (u32, 
         .filter(|(vk, _)| keys.iter().any(|k| k.virtual_key == *vk))
         .fold(0, |all, (_, action)| all | action);
     for pad in pads.iter().flatten() {
-        // Controller toggle for the F10 settings menu (Issue #32):
-        // View + Menu (Back+Start / Create+Options) or LB + RB + View.
+        // Controller toggle for the F10 settings menu:
+        // LB + RB + View always active; View + Menu (Start+Select) is opt-in via
+        // LARP_OVERLAY_PAD_CHORD=1 so Pause/Map buttons respond with zero delay.
         const CHORD_VIEW_MENU: u32 = VIEW | MENU;
         const CHORD_BUMPERS_VIEW: u32 = LEFT_SHOULDER | RIGHT_SHOULDER | VIEW;
-        if (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU
+        let view_menu_on = std::env::var_os("LARP_OVERLAY_PAD_CHORD").is_some_and(|v| v == "1");
+        if (view_menu_on && (pad.buttons & CHORD_VIEW_MENU) == CHORD_VIEW_MENU)
             || (pad.buttons & CHORD_BUMPERS_VIEW) == CHORD_BUMPERS_VIEW
         {
             held |= menu::TOGGLE;
@@ -641,20 +643,21 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_deflected.active(held_past, btns_past, &vks_past, t1));
     assert!(!sw_deflected.active(held_past, btns_past, &vks_past, t0 + menu::SWALLOW_MAX));
 
-    // Controller close chord (View+Menu) with analog drift stays swallowed
-    // across a slow (~1 s) hold while either chord button is held, then
-    // releases despite ongoing drift (or at SWALLOW_MAX if held past the cap).
-    let chord_close = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
+    // View+Menu stays off unless LARP_OVERLAY_PAD_CHORD=1; LB+RB+View opens the menu.
+    let view_menu = PadState { buttons: VIEW | MENU, left_x: 0.35, ..Default::default() };
+    let (vm_h, vm_b, _) = menu_poll_state(&[Some(view_menu), None, None, None], &[]);
+    assert_eq!((vm_h, vm_b), (0, VIEW | MENU));
+    let chord_close = PadState { buttons: LEFT_SHOULDER | RIGHT_SHOULDER | VIEW, left_x: 0.35, ..Default::default() };
     let (ch, cb, cv) = menu_poll_state(&[Some(chord_close), None, None, None], &[]);
-    assert_eq!((ch, cb), (menu::TOGGLE, VIEW | MENU));
+    assert_eq!((ch, cb), (menu::TOGGLE | menu::PREV_PAGE | menu::NEXT_PAGE, LEFT_SHOULDER | RIGHT_SHOULDER | VIEW));
     let sw_chord = menu::Swallow::start(ch, cb, &cv, t0);
     let at_1s = t0 + Duration::from_secs(1);
     assert!(sw_chord.active(ch, cb, &cv, at_1s));
     let view_only = PadState { buttons: VIEW, left_x: 0.35, ..Default::default() };
     let (vh, vb, vv) = menu_poll_state(&[Some(view_only), None, None, None], &[]);
     assert!(sw_chord.active(vh, vb, &vv, at_1s));
-    let menu_only = PadState { buttons: MENU, left_x: 0.35, ..Default::default() };
-    let (mh, mb, mv) = menu_poll_state(&[Some(menu_only), None, None, None], &[]);
+    let lb_only = PadState { buttons: LEFT_SHOULDER, left_x: 0.35, ..Default::default() };
+    let (mh, mb, mv) = menu_poll_state(&[Some(lb_only), None, None, None], &[]);
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));

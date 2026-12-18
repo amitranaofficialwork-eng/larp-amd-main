@@ -1,0 +1,49 @@
+﻿{
+  "$schema": "https://opencode.ai",
+  "provider": {
+    "llamacpp": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "llama.cpp (Vulkan Hybrid)",
+      "options": {
+        "baseURL": "http://localhost:8080/v1"
+      },
+      "models": {
+        "qwen3.6-35b-a3b": {
+          "name": "Qwen 3.6 35B-A3B (MoE Offload)",
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          }
+        }
+      }
+    },
+    "ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ollama (12GB VRAM)",
+      "options": {
+        "baseURL": "http://localhost:11434/v1"
+      },
+      "models": {
+        "gemma4:12b": {
+          "name": "Gemma 4 12B (GPU)",
+          "limit": {
+            "context": 64000,
+            "output": 8192
+          }
+        }
+      }
+    }
+  },
+  "model": "ollama/gemma4:12b",
+  "small_model": "ollama/gemma4:12b",
+  "agent": {
+    "plan": {
+      "model": "llamacpp/qwen3.6-35b-a3b",
+      "description": "Upstream git merges aur RX 6000 D3D12 architecture check"
+    },
+    "build": {
+      "model": "ollama/gemma4:12b",
+      "description": "Fast HLSL shaders, build flags, aur FPS code edits"
+    }
+  }
+}

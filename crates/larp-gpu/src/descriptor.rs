@@ -1879,6 +1879,69 @@ pub(crate) fn view_of_record(r: &Record) -> Option<View> {
     view_at(r.i, r.generation)
 }
 
+/// Captures `entries.len()` coherent 32-byte view records starting from `table`
+/// with one shared acquire fence per chunk of 32 (`vodka ae5890b`).
+#[inline]
+pub(crate) fn read_records_table_batch(
+    table: u64,
+    entries: &[u32],
+    index_mask: u32,
+    out: &mut [[u64; 4]],
+) {
+    assert_eq!(entries.len(), out.len());
+    if table == 0 {
+        out.fill([0; 4]);
+        return;
+    }
+    read_records_batch(entries, out, |&entry| {
+        table.checked_add(u64::from(entry & index_mask) * 32).unwrap_or(0)
+    });
+}
+
+/// Nonzero handles must name live 32-byte view slots; zero fills `[0; 4]`.
+#[inline]
+pub(crate) fn read_records_handles(handles: &[u64], out: &mut [[u64; 4]]) {
+    assert_eq!(handles.len(), out.len());
+    read_records_batch(handles, out, |&handle| handle);
+}
+
+#[inline]
+fn read_records_batch<T>(entries: &[T], out: &mut [[u64; 4]], handle_of: impl Fn(&T) -> u64) {
+    use std::sync::atomic::Ordering;
+    const CHUNK: usize = 32;
+    debug_assert_eq!(entries.len(), out.len());
+    let mut pending = [(0, &STRIPE[0].0, 0); CHUNK];
+    for (entries, out) in entries.chunks(CHUNK).zip(out.chunks_mut(CHUNK)) {
+        let batch = &mut pending[..entries.len()];
+        for (slot, entry) in batch.iter_mut().zip(entries) {
+            let handle = handle_of(entry);
+            let counter = stripe(handle);
+            *slot = (handle, counter, counter.load(Ordering::Acquire));
+        }
+        for (&(handle, _, before), words) in batch.iter().zip(out.iter_mut()) {
+            if handle == 0 || handle > u64::MAX - 31 {
+                *words = [0; 4];
+            } else if before & STRIPE_WRITERS == 0 {
+                // SAFETY: eight u32s and four u64s have identical size and validity.
+                *words = unsafe { std::mem::transmute(read_words::<8>(handle)) };
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        std::sync::atomic::compiler_fence(Ordering::Acquire);
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(Ordering::Acquire);
+        for (&(handle, counter, before), words) in batch.iter().zip(out) {
+            if (before & STRIPE_WRITERS != 0 || counter.load(Ordering::Relaxed) != before)
+                && handle != 0
+                && handle <= u64::MAX - 31
+            {
+                // SAFETY: same array conversion as above.
+                *words = unsafe { std::mem::transmute(read_record::<8>(handle)) };
+            }
+        }
+    }
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.

@@ -233,6 +233,14 @@ pub(crate) fn region_in(heap: &ID3D12DescriptorHeap) -> bool {
     REGION.get().is_some_and(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
 }
 
+/// If `heap` is the staging heap, returns its `(base, slots)` bounds.
+pub(crate) fn region_bounds(heap: &ID3D12DescriptorHeap) -> Option<(u32, u32)> {
+    REGION
+        .get()
+        .filter(|r| windows::core::Interface::as_raw(&r._heap) == windows::core::Interface::as_raw(heap))
+        .map(|r| (r.base, r.slots))
+}
+
 fn heap() -> Option<&'static Heap> {
     REGION.get()
 }
@@ -242,7 +250,12 @@ fn heap() -> Option<&'static Heap> {
 #[inline]
 pub(crate) fn numbered(index: u32) -> Option<usize> {
     let heap = heap()?;
-    index.checked_sub(heap.base).filter(|&n| n < heap.slots).map(|n| n as usize)
+    numbered_in(heap.base, heap.slots, index)
+}
+
+#[inline]
+pub(crate) fn numbered_in(base: u32, slots: u32, index: u32) -> Option<usize> {
+    index.checked_sub(base).filter(|&n| n < slots).map(|n| n as usize)
 }
 
 /// Where staging slot `slot` is.
@@ -693,6 +706,18 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// concurrent making to be retried, never clear a published unrelated view.
 static MIP_VERSIONS: [AtomicU64; 1 << 14] = [const { AtomicU64::new(0) }; 1 << 14];
 
+/// An unmade view may become available without moving a staged slot.
+/// Retry placeholders without invalidating unrelated buffer or texture views (`vodka B3`).
+static PUBLISHED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn published() -> u64 {
+    PUBLISHED.load(Acquire)
+}
+
+pub(crate) fn note_published() {
+    PUBLISHED.fetch_add(1, Release);
+}
+
 fn mip_version(handle: u64) -> &'static AtomicU64 {
     &MIP_VERSIONS[handle as usize % MIP_VERSIONS.len()]
 }
@@ -729,6 +754,7 @@ pub(crate) fn mips_changed(handles: &[u64]) {
         count_n(N::LookedPlaced, looked);
         count_n(N::Searched, searched);
     }
+    note_published();
 }
 
 fn clear_answer(entry: Option<&Entry>, generation: u32) {

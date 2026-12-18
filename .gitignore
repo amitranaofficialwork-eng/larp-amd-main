@@ -33,3 +33,10 @@ node_modules/
 /logs/
 /saves/
 /storage/
+
+target/
+__pycache__/
+*.pyc
+cache/
+logs/
+*.log

@@ -2256,7 +2256,8 @@ impl Queue {
     /// changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8, first: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
+        // A worker may have released the pipeline since queue() checked warmed.
+        if prev >= priority || (priority == QUEUED && p.warmed.load(Ordering::Relaxed)) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);

@@ -16,9 +16,8 @@
 //! it on its queue has finished, with the first failure (in queue order)
 //! since the previous status entry, or success.
 //!
-//! A BCPack request from a file is served from the decoded-result store
-//! when it holds the same request's bytes, and its decoded bytes are kept
-//! there when not ([`store`]). Plain zlib reads may reuse decoded bytes in RAM.
+//! File-backed BCPack and large plain zlib requests can reuse decoded bytes
+//! across runs ([`store`]). Plain zlib first checks a working set in RAM.
 //! Diagnostics builds count the requests and their time ([`stats`]).
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -661,8 +660,8 @@ impl Scheduler {
     }
 }
 
-/// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
+/// Keeps file-backed BCPack and large plain zlib results in the cache
+/// directory across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
     store::open(dir);
 }
@@ -1355,19 +1354,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
     }
-    if let Some(result) = inflate_cache::serve(request) {
-        let data = result?;
-        stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| {
+    let miss = match inflate_cache::lookup(request) {
+        inflate_cache::Lookup::Hit(data) => {
+            return write_decoded(request, into, None, |out| {
                 out[..data.len()].copy_from_slice(&data);
                 Ok(data.len())
-            })
-        })?;
-        return Ok(Served::Decoded);
-    }
+            });
+        }
+        inflate_cache::Lookup::Miss(miss) => Some(miss),
+        inflate_cache::Lookup::Direct => None,
+    };
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    // The store: a BCPack request from a file it holds is written from
-    // there, through the same destination path as a decode.
+    // Probe the store before reading the archive or allocating decode space.
     let wanted = store::wanted(request, file_id(request));
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
@@ -1386,13 +1384,35 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 Ok(n)
             })
         })?;
+        if let Some(miss) = miss {
+            miss.remember_stored(&bytes[..n]);
+        }
         return Ok(Served::Stored);
     }
     let source = unpacked_source(request, bc)?;
+    if let Some(miss) = miss
+        && let Some(data) = miss.serve(request, &source)?
+    {
+        return write_decoded(request, into, wanted, |out| {
+            out[..data.len()].copy_from_slice(&data);
+            Ok(data.len())
+        });
+    }
+    write_decoded(request, into, wanted, |out| unpack(request, bc, tables, &source, out))
+}
+
+fn write_decoded(
+    request: &Request,
+    into: Option<&Destination>,
+    wanted: Option<store::Wanted<'_>>,
+    fill: impl FnOnce(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<Served, HRESULT> {
+    let options = request.options;
+    let size = request.destination_size as usize;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
+            let n = fill(out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1520,7 +1540,31 @@ fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     stats::timed(Phase::Inflate, || inflate_into(source, out))
 }
 
+fn use_libdeflate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_INFLATE").as_deref() != Ok("zlib-rs"))
+}
+
+thread_local! {
+    static DECOMP: std::cell::RefCell<Option<larp_deflate::Decompressor>> =
+        std::cell::RefCell::new(larp_deflate::Decompressor::new());
+}
+
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if use_libdeflate()
+        && let Some(result) = DECOMP.with_borrow_mut(|slot| {
+            slot.as_mut().map(|d| d.zlib(source, out))
+        })
+    {
+        return result.map_err(|e| {
+            tracing::debug!(error = e.0, "dstorage: libdeflate zlib stream");
+            INVALID_DATA
+        });
+    }
+    inflate_zlib(source, out)
+}
+
+fn inflate_zlib(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));

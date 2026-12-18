@@ -166,10 +166,68 @@ unsafe fn com_release(ptr: This) {
     release(ptr);
 }
 
-fn release_refs(refs: Vec<usize>) {
+fn release_refs(refs: impl IntoIterator<Item = usize>) {
     for ptr in refs {
         // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
         unsafe { com_release(ptr as This) };
+    }
+}
+
+static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)]
+pub(crate) fn empty_lists_elided() -> u64 {
+    EMPTY_LISTS_ELIDED.load(Relaxed)
+}
+
+const RETAIN_SLOTS: usize = 32;
+
+/// Non-owning membership index. Pins move to Inner at each handover and
+/// cannot be released while the front is still open. Never evict a key:
+/// a collision or overflow must not acquire a second pin (`vodka W3-5`).
+#[derive(Default)]
+struct Retained {
+    slots: [usize; RETAIN_SLOTS],
+    overflow: Option<Box<crate::host::FastSet<usize>>>,
+    overflow_active: bool,
+}
+
+impl Retained {
+    #[inline]
+    fn insert(&mut self, addr: usize) -> bool {
+        debug_assert_ne!(addr, 0);
+        if self.overflow_active {
+            return self.overflow.as_mut().expect("active overflow set").insert(addr);
+        }
+        let start = addr >> 5;
+        for i in 0..RETAIN_SLOTS {
+            let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
+            if *slot == addr {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = addr;
+                return true;
+            }
+        }
+        let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
+        set.clear();
+        set.extend(self.slots);
+        set.insert(addr);
+        self.overflow_active = true;
+        true
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots = [0; RETAIN_SLOTS];
+        self.overflow_active = false;
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+            if set.capacity() > 512 {
+                self.overflow = None;
+            }
+        }
     }
 }
 
@@ -183,9 +241,11 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    retained: Retained,
+    /// Any command whose translation could be observed outside this list.
+    has_work: bool,
+    /// Even a state-only prefix can have external work recorded on its back.
+    handed_any: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -209,13 +269,20 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if !self.retained.insert(addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+    }
+
+    fn clear_refs(&mut self) {
+        self.retained.clear();
+        release_refs(self.refs.drain(..));
+        if self.refs.capacity() > 512 {
+            self.refs = Vec::new();
+        }
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -227,11 +294,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
-        self.last_ref = 0;
-        let refs = std::mem::take(&mut self.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
-        }
+        self.clear_refs();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -240,6 +303,8 @@ impl Front {
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
+        self.has_work = false;
+        self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
@@ -251,6 +316,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -263,6 +329,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -286,16 +353,17 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = take_word_buf();
-        let words = std::mem::replace(&mut self.words, fresh);
-        let refs = std::mem::take(&mut self.refs);
+        let words = if self.closed {
+            std::mem::take(&mut self.words)
+        } else {
+            self.handed_any = true;
+            std::mem::replace(&mut self.words, take_word_buf())
+        };
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push_back(words);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            inner.refs.append(&mut self.refs);
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if !schedule {
@@ -318,9 +386,19 @@ impl Front {
         if self.closed {
             return;
         }
-        self.put(CLOSE, &[]);
         self.closed = true;
+        let Some(recording) = &self.recording else { return };
+        // Elide state-only recordings without a worker wakeup or host list (`vodka B5`).
+        if !self.has_work && !self.handed_any && !larp_tracy::ON && !crate::cardzones::times() {
+            recording.mark_empty_done();
+            give_back_one(std::mem::take(&mut self.words));
+            self.clear_refs();
+            EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+            return;
+        }
+        self.words.push(CLOSE);
         self.hand_over();
+        self.clear_refs();
     }
 }
 
@@ -402,6 +480,25 @@ fn take_word_buf() -> Vec<u64> {
         });
     }
     first
+}
+
+fn give_back_one(s: Vec<u64>) {
+    if s.capacity() == 0 {
+        return;
+    }
+    let mut pending = Some(s);
+    let _ = TLS_WORDS.try_with(|c| {
+        let mut local = c.borrow_mut();
+        if let Some(buf) = pending.as_mut().filter(|b| b.capacity() <= 16 * CHUNK && local.len() < TLS_WORDS_MAX) {
+            let mut stolen = std::mem::take(buf);
+            stolen.clear();
+            local.push(stolen);
+            pending = None;
+        }
+    });
+    if let Some(s) = pending {
+        held(&WORDS).keep(s);
+    }
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
@@ -489,6 +586,19 @@ impl Recording {
 
     fn done(&self) -> bool {
         self.done.load(Acquire)
+    }
+
+    /// No chunk escaped the front. A null back is omitted by submitted().
+    fn mark_empty_done(&self) {
+        let mut inner = held(&self.inner);
+        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        inner.closed = true;
+        self.done.store(true, Release);
+        let wake = self.waiters.load(Acquire) != 0;
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
     }
 
     /// The list of ours it went to (null: none yet).
@@ -1253,6 +1363,23 @@ const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
+/// Only translation that can be discarded with a fresh, unshared back.
+#[inline]
+const fn is_pure_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
+    ) || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        || (!cfg!(feature = "diagnostics")
+            && (op == Plain::STENCIL_REF as u64
+                || op == Plain::DEPTH_BOUNDS as u64
+                || op == Plain::QUAD_MASK as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64))
+}
+
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
     if items.is_null() || count == 0 {
@@ -1984,6 +2111,7 @@ mod upload_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            host_on_reset: false,
             thin: thin::Front::default(),
         });
         list.thin.closed = true;
@@ -2204,7 +2332,8 @@ mod upload_tests {
 
         // Begin a recording and bind `dummy` as pipeline.
         list.thin.begin(0, dummy);
-        // Repeated consecutive bind is deduplicated (still 1 retained ref).
+        // Repeat with another command to avoid state-only elision, and check dedup.
+        super::draw(this, 3, 1, 0, 0);
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
 
@@ -2215,6 +2344,31 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn state_only_recording_short_circuits_without_worker_or_host_list() {
+        static EMPTY_HEADER: Table<3> = Table(object::missing_table::<{ object::PIPELINE }, 3>());
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&*list as *const List).cast();
+        let dummy = object::Object::new(&EMPTY_HEADER);
+        list.thin.begin(0, &dummy);
+        super::viewports(this, 1, &windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT::default());
+        super::compute_constant(this, 0, 42, 0);
+        let rec = list.thin.recording.clone().unwrap();
+        let before = super::empty_lists_elided();
+        super::list_close(this);
+        if larp_tracy::ON || crate::cardzones::times() {
+            rec.wait(true);
+            return;
+        }
+        assert!(rec.done());
+        assert!(super::empty_lists_elided() > before);
+        assert_eq!(rec.handed.load(Ordering::Acquire), 0);
+        assert!(rec.back().is_null());
+        assert!(list.thin.refs.is_empty());
+        let lists = super::submitted(&[this]);
+        assert!(lists.is_empty());
     }
 
     #[test]

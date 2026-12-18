@@ -362,6 +362,7 @@ fn keep_copy(number: u64, (lease, list): Small) {
 
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SLAB_ZEROS_UNWAITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
@@ -679,19 +680,41 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
+    ram_idle_ms_for(avail_phys, crate::memory_saver::enabled())
+}
+
+fn ram_idle_ms_for(avail_phys: Option<u64>, saver: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
-    const NORMAL_MS: u64 = 10_000;
-    const MODERATE_MS: u64 = 5_000;
+    let (normal_ms, moderate_ms) = if saver { (5_000, 3_000) } else { (10_000, 5_000) };
     const HIGH_MS: u64 = 2_000;
     let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+        return normal_ms;
     };
     if avail < 2 * GIB {
         HIGH_MS
     } else if avail < 4 * GIB {
-        MODERATE_MS
+        moderate_ms
     } else {
-        NORMAL_MS
+        normal_ms
+    }
+}
+
+#[cfg(test)]
+mod ram_idle_tests {
+    use super::ram_idle_ms_for;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn the_memory_saver_shortens_the_normal_and_moderate_timeouts() {
+        assert_eq!(ram_idle_ms_for(Some(8 * GIB), false), 10_000);
+        assert_eq!(ram_idle_ms_for(Some(3 * GIB), false), 5_000);
+        assert_eq!(ram_idle_ms_for(Some(GIB), false), 2_000);
+        assert_eq!(ram_idle_ms_for(None, false), 10_000);
+        assert_eq!(ram_idle_ms_for(Some(8 * GIB), true), 5_000);
+        assert_eq!(ram_idle_ms_for(Some(3 * GIB), true), 3_000);
+        assert_eq!(ram_idle_ms_for(Some(GIB), true), 2_000);
+        assert_eq!(ram_idle_ms_for(None, true), 5_000);
     }
 }
 
@@ -2026,11 +2049,14 @@ static HOST: OnceLock<Option<Host>> = OnceLock::new();
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
-        Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
-            None
+    HOST.get_or_init(|| {
+        crate::ownedslab::log_mode();
+        match create() {
+            Ok(host) => Some(host),
+            Err(e) => {
+                tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+                None
+            }
         }
     })
     .as_ref()
@@ -3382,6 +3408,7 @@ const SCRATCH_CHUNK: u64 = 4 << 20;
 const SCRATCH_FIRST: u64 = 256 << 10;
 /// The most bytes of chunks kept while no list holds them.
 const SPARE_MOST: u64 = 128 << 20;
+const SPARE_MOST_TIGHT: u64 = 32 << 20;
 
 // Lists share their scratch chunks: a list takes a chunk when it first
 // needs one, a small one first, and gives all of them back when it is
@@ -3424,10 +3451,17 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     host.upload_buffer(Pool::Bind, size)
 }
 
+fn coarse_or_now_ms() -> u64 {
+    match COARSE_MS.load(Ordering::Relaxed) {
+        0 => now_ms(),
+        ms => ms,
+    }
+}
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+/// for one of the same size, with the coarse millisecond they entered the pool.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: Vec<(T, u64, u64)>,
     bytes: u64,
 }
 
@@ -3438,21 +3472,71 @@ impl<T> Spare<T> {
 
     /// A kept thing of `size` bytes, the one given last.
     fn take(&mut self, size: u64) -> Option<T> {
-        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        let at = self.kept.iter().rposition(|(_, s, _)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
-    fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
+    fn give(&mut self, thing: T, size: u64, most: u64, now: u64) -> Option<T> {
         if self.bytes + size > most {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
+        self.kept.push((thing, size, now));
         None
     }
+
+    /// Removes entries that stayed idle in the spare pool for at least `idle_ms`.
+    fn trim_idle(&mut self, now: u64, idle_ms: u64) -> Vec<(T, u64)> {
+        if self.kept.is_empty() {
+            return Vec::new();
+        }
+        let mut drained = Vec::new();
+        let mut kept = Vec::with_capacity(self.kept.len());
+        for (thing, size, at) in std::mem::take(&mut self.kept) {
+            if now.saturating_sub(at) >= idle_ms {
+                self.bytes -= size;
+                drained.push((thing, size));
+            } else {
+                kept.push((thing, size, at));
+            }
+        }
+        self.kept = kept;
+        drained
+    }
+}
+
+/// Idle ages after which spare scratch list chunks are returned to the OS/driver.
+const SPARE_IDLE_MS: u64 = 10_000;
+const SPARE_IDLE_URGENT_MS: u64 = 1_000;
+
+/// Releases scratch list chunks that stayed idle in [`SPARE`] past the idle window.
+pub(crate) fn trim_idle_list_buffers(urgent: bool) {
+    if !crate::perf_flags::trim_list_buffers() {
+        return;
+    }
+    let now = coarse_or_now_ms();
+    let idle_ms = if urgent { SPARE_IDLE_URGENT_MS } else { SPARE_IDLE_MS };
+    let drained = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.trim_idle(now, idle_ms)
+    };
+    if drained.is_empty() {
+        return;
+    }
+    let mut bytes = 0u64;
+    for (_, size) in &drained {
+        bytes += *size;
+    }
+    let count = drained.len() as u64;
+    ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+    // Freed outside the lock.
+    drop(drained);
 }
 
 /// Scratch chunks no list holds.
@@ -3493,11 +3577,13 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
+    let now = coarse_or_now_ms();
     let mut freed = Vec::new();
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let cap = if crate::cardmem::tight_budget() { SPARE_MOST_TIGHT } else { SPARE_MOST };
         for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
+            match spare.give(chunk, size, cap, now) {
                 None => {
                     ALIVE[3].fetch_add(1, Ordering::Relaxed);
                     ALIVE[4].fetch_add(size, Ordering::Relaxed);
@@ -7361,23 +7447,35 @@ impl PreludeSends {
         self.mips_sent.clear();
     }
 
-    fn prepend_into(&mut self, target: &mut Vec<Option<ID3D12CommandList>>, ends: &mut [usize]) {
-        prepend_batch(&mut self.lists, target, ends);
+    fn prepend_into(&mut self, target: &mut Vec<Option<ID3D12CommandList>>, ends: &mut Vec<usize>, split: bool) -> bool {
+        prepend_batch(&mut self.lists, target, ends, split)
     }
 }
 
+/// Return the upload mark and just the marks for title writes. A synthetic
+/// upload boundary must never satisfy a title write (`vodka G1`).
+fn submission_marks(marks: &[u64], fence: u64, split: bool) -> (u64, &[u64]) {
+    (marks.first().copied().unwrap_or(fence), &marks[usize::from(split)..])
+}
+
 /// Prepends `prefix` to `target` (preserving relative order in both) and
-/// shifts every group-end index in `ends` by `prefix.len()`.
-fn prepend_batch<T>(prefix: &mut Vec<T>, target: &mut Vec<T>, ends: &mut [usize]) {
+/// shifts every group-end index in `ends` by `prefix.len()`. When `split`
+/// and `target` are non-empty, inserts a group end right after the prefix.
+fn prepend_batch<T>(prefix: &mut Vec<T>, target: &mut Vec<T>, ends: &mut Vec<usize>, split: bool) -> bool {
     let n = prefix.len();
     if n == 0 {
-        return;
+        return false;
     }
+    let split = split && !target.is_empty();
     prefix.append(target);
     std::mem::swap(prefix, target);
-    for end in ends {
+    for end in ends.iter_mut() {
         *end += n;
     }
+    if split {
+        ends.insert(0, n);
+    }
+    split
 }
 
 /// P0 (#5707): fires `heapfeed::executed` for a cut submission once its
@@ -7792,9 +7890,7 @@ impl Host {
                 PreludeWork::Sync => crate::barriers::sync_on(list7.expect("barrier interface for a repeated wait")),
                 PreludeWork::TitleBarriers(batches) => {
                     let list7 = list7.expect("barrier interface for title barriers");
-                    for batch in batches {
-                        batch.record(list7);
-                    }
+                    crate::barriers::record_batches(list7, &batches);
                 }
                 PreludeWork::Fills(fills) => {
                     // Adjacent fills use separate scratch allocations. Order
@@ -7871,6 +7967,9 @@ impl Host {
         if owned.is_empty() {
             return;
         }
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(number);
+        }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
@@ -7913,6 +8012,9 @@ impl Host {
     fn readback_up_send(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>, coalesce: Option<&mut PreludeSends>) {
         if owned.is_empty() {
             return;
+        }
+        if coalesce.is_none() && SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed) {
+            self.behind_copies(crate::queues::GRAPHICS);
         }
         self.graphics_send(crate::queues::SEND_READBACK, |t| {
             owned
@@ -8237,6 +8339,64 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn slab_test_copy(&self, from: &ID3D12Resource, to: &ID3D12Resource, len: u64) {
+        let _guard = self.submitted.lock().unwrap();
+        assert_eq!(STARTED.load(Ordering::Acquire), FINISHED.load(Ordering::Acquire), "run this test alone");
+        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        retire((from.clone(), to.clone()));
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(number);
+        }
+        self.copy_send(number, &[CopyUp { class: CopyClass::Object, from, to, offset: 0, at: 0, len }]);
+        self.signal_copies();
+        let value = self.copy_sent.load(Ordering::Acquire);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            // SAFETY: this queue signalled its own fence after the copy.
+            let done = unsafe { self.copy_fence.GetCompletedValue() };
+            assert_ne!(done, u64::MAX, "device removed");
+            if done >= value {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "copy timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        FINISHED.store(number, Ordering::Release);
+        bury(number);
+    }
+
+    fn flush_slab_zeros(&self, number: u64) {
+        let zeros = crate::ownedslab::take_pending_zeros();
+        if zeros.is_empty() {
+            return;
+        }
+        self.flush_copy_batch(crate::ride::Metric::CopyFlushRollover);
+        let source = crate::ownedslab::zero_source().expect("reused slots require a zero source");
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for copy slab clears"));
+        };
+        // SAFETY: source is permanent; keep_copy + retire tie list and destinations to `number`.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                for (dst, len) in &zeros {
+                    list.CopyBufferRegion(dst, 0, source, 0, *len);
+                }
+                list.Close()?;
+                crate::paging::execute(&self.copy_queue, &[Some(list.clone().cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copy slab clears could not be sent on the copy queue ({e})"));
+        }
+        retire(zeros);
+        keep_copy(number, (lease, list));
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        SLAB_ZEROS_UNWAITED.store(true, Ordering::Relaxed);
+    }
+
     /// Ahead of submission `number`'s lists, under the submission lock:
     /// `copies` go to the copy queue. Adjacent `copy_send` calls within the same
     /// submission append into one open command list (`PENDING_COPY`) until
@@ -8334,6 +8494,9 @@ impl Host {
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+        if queue == crate::queues::GRAPHICS {
+            SLAB_ZEROS_UNWAITED.store(false, Ordering::Relaxed);
+        }
         if value <= waited[queue] {
             crate::ride::submit_count(crate::ride::Metric::CopyFenceCurrent);
             return;
@@ -9330,7 +9493,7 @@ impl Host {
         if prelude.is_empty() {
             return;
         }
-        if prelude.heap_scatter.is_some() {
+        if prelude.heap_scatter.is_some() || SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed) {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         crate::cardzones::layers_flush_prepended(self, crate::queues::GRAPHICS);
@@ -9441,7 +9604,7 @@ impl Host {
         // queue was sent bytes for (a taken buffer's copy, a buffer
         // object's): the graphics queue, which runs them, goes behind
         // those first, as the submission's lists do.
-        if !copies.is_empty() {
+        if !copies.is_empty() || (!dirty.is_empty() && SLAB_ZEROS_UNWAITED.load(Ordering::Relaxed)) {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         if (!dirty.is_empty() || !copies.is_empty())
@@ -11289,6 +11452,9 @@ impl Host {
             crate::ride::lap(&mut heap_clock, crate::ride::Metric::EarlyHeapUs);
         }
         if !own {
+            if crate::ownedslab::zeros_waiting() {
+                self.flush_slab_zeros(this_submission);
+            }
             // Drain any already-queued piece and owned buffer uploads early and
             // signal the copy queue immediately so copy DMA overlaps submission prep
             // (OceanDrive 58d4718b8b).
@@ -11598,6 +11764,9 @@ impl Host {
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
+        if crate::ownedslab::zeros_waiting() {
+            self.flush_slab_zeros(this_submission);
+        }
         self.signal_copies();
         // `LARP_HEAP_DIRECT` / `LARP_OBJECT_DIRECT`: past the last take of
         // queued heap copies and object uploads, cut this submission so writes
@@ -11682,6 +11851,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let mut split_prelude = false;
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -11701,7 +11871,11 @@ impl Host {
                 // Prepend coalesced `GRAPHICS` helper lists into this batch and
                 // shift group end indices accordingly.
                 if let Some(ref mut prelude) = prelude_sends {
-                    prelude.prepend_into(&mut lists, &mut ends);
+                    split_prelude = prelude.prepend_into(
+                        &mut lists,
+                        &mut ends,
+                        defer_sends_signal && crate::queues::split_async_prelude(),
+                    );
                 }
                 // A group that would end with the submission's last list
                 // is the submission itself.
@@ -11730,12 +11904,12 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            let (mark, marks) = submission_marks(&marks, fence, split_prelude);
             if let Some(mut prelude) = prelude_sends {
                 prelude.finish(self);
                 prelude.recycle();
             }
             if defer_sends_signal {
-                let mark = marks.first().copied().unwrap_or(fence);
                 self.sends_at.store(mark, Ordering::Release);
             }
             let mut closed: Vec<Closed> = Vec::new();
@@ -15653,6 +15827,7 @@ impl Meter {
         crate::hostmem::second();
         crate::vramtrace::second();
         crate::heaps::second();
+        crate::ownedslab::sweep();
         crate::heapfeed::line(frames);
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
@@ -18473,7 +18648,7 @@ mod in_air_seqlock_tests {
 
 #[cfg(test)]
 mod prelude_sends_tests {
-    use super::prepend_batch;
+    use super::{prepend_batch, submission_marks};
 
     #[test]
     fn recycling_helpers_keeps_empty_storage_and_preserves_group_boundaries() {
@@ -18484,8 +18659,8 @@ mod prelude_sends_tests {
         let mut title = Vec::with_capacity(16);
         title.resize(3, None);
         let storage = title.as_ptr();
-        let mut ends = [0, 0, 1, 3];
-        helper.prepend_into(&mut title, &mut ends);
+        let mut ends = vec![0, 0, 1, 3];
+        helper.prepend_into(&mut title, &mut ends, false);
         assert_eq!(title.len(), 4);
         assert_eq!(ends, [1, 1, 2, 4]);
         helper.recycle();
@@ -18500,15 +18675,29 @@ mod prelude_sends_tests {
 
     #[test]
     fn prepend_batch_preserves_order_and_shifts_group_ends() {
-        let mut prefix = vec!["obj", "mip"];
-        let mut target = vec!["title0", "title1", "title2", "copyback"];
-        let mut ends = vec![2, 4];
+        for active in [false, true] {
+            let mut prefix = vec!["obj", "mip"];
+            let mut target = vec!["title0", "title1", "title2", "copyback"];
+            let mut ends = vec![2, 4];
 
-        prepend_batch(&mut prefix, &mut target, &mut ends);
+            let split = prepend_batch(&mut prefix, &mut target, &mut ends, active);
 
-        assert!(prefix.is_empty());
-        assert_eq!(target, ["obj", "mip", "title0", "title1", "title2", "copyback"]);
-        assert_eq!(ends, [4, 6]);
+            assert_eq!(split, active);
+            assert!(prefix.is_empty());
+            assert_eq!(target, ["obj", "mip", "title0", "title1", "title2", "copyback"]);
+            if active {
+                assert_eq!(ends, [2, 4, 6]);
+                assert_eq!(submission_marks(&[41, 42], 43, split), (41, &[42][..]));
+                assert_eq!(submission_marks(&[41], 42, split), (41, &[][..]));
+            } else {
+                assert_eq!(ends, [4, 6]);
+                assert_eq!(submission_marks(&[42], 43, split), (42, &[42][..]));
+                assert_eq!(submission_marks(&[], 42, split), (42, &[][..]));
+            }
+        }
+        let mut ends = Vec::new();
+        assert!(prepend_batch(&mut vec![1], &mut vec![2], &mut ends, true));
+        assert_eq!(ends, [1]);
     }
 
     #[test]
@@ -18517,7 +18706,7 @@ mod prelude_sends_tests {
         let mut target = vec!["title0", "title1"];
         let mut ends = vec![1];
 
-        prepend_batch(&mut prefix, &mut target, &mut ends);
+        assert!(!prepend_batch(&mut prefix, &mut target, &mut ends, true));
 
         assert!(prefix.is_empty());
         assert_eq!(target, ["title0", "title1"]);
@@ -18530,7 +18719,7 @@ mod prelude_sends_tests {
         let mut target: Vec<&str> = Vec::new();
         let mut ends: Vec<usize> = Vec::new();
 
-        prepend_batch(&mut prefix, &mut target, &mut ends);
+        assert!(!prepend_batch(&mut prefix, &mut target, &mut ends, true));
 
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj"]);
@@ -18727,5 +18916,34 @@ mod read_copy_layout_tests {
                 ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
             ]),
         );
+    }
+}
+
+#[cfg(test)]
+mod spare_buffer_tests {
+    use super::Spare;
+
+    #[test]
+    fn spare_trim_idle_releases_only_stale_entries_and_updates_bytes() {
+        let mut spare = Spare::new();
+        assert!(spare.give(1u32, 4 << 20, 32 << 20, 1_000).is_none());
+        assert!(spare.give(2u32, 4 << 20, 32 << 20, 11_500).is_none());
+        assert_eq!(spare.bytes, 8 << 20);
+
+        let trimmed = spare.trim_idle(12_000, 10_000);
+        assert_eq!(trimmed, vec![(1u32, 4 << 20)]);
+        assert_eq!(spare.bytes, 4 << 20);
+        assert_eq!(spare.take(4 << 20), Some(2u32));
+        assert_eq!(spare.bytes, 0);
+    }
+
+    #[test]
+    fn spare_trim_idle_respects_budget_and_urgent_window() {
+        let mut spare = Spare::new();
+        assert!(spare.give(10u32, 8 << 20, 12 << 20, 5_000).is_none());
+        assert_eq!(spare.give(11u32, 8 << 20, 12 << 20, 5_000), Some(11u32));
+        let drained = spare.trim_idle(6_000, 1_000);
+        assert_eq!(drained, vec![(10u32, 8 << 20)]);
+        assert_eq!(spare.bytes, 0);
     }
 }

@@ -364,7 +364,9 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let base = if process_budget == 0 { physical } else { process_budget.min(physical) };
+    let floor = (physical / 4).min(1536 << 20);
+    ((base / 3).max(floor).min(physical / 3)) & !0xFFFF
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
@@ -1307,7 +1309,23 @@ impl RefusalKind {
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
+const REFUSAL_YIELD_THRESHOLD: u32 = 64;
 const REFUSAL_BACKOFF: Duration = Duration::from_millis(1);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalBackoff {
+    Spin,
+    Yield,
+    Sleep(Duration),
+}
+
+fn refusal_backoff(streak: u32) -> RefusalBackoff {
+    match streak {
+        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
+        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
+        _ => RefusalBackoff::Sleep(REFUSAL_BACKOFF),
+    }
+}
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1361,22 +1379,21 @@ impl Drop for WaiterGuard<'_> {
 /// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
 /// the pool budget or arena room is exhausted. Must be called AFTER dropping
 /// [`Locked`] and [`state()`].
-fn bump_refusal_spin(kind: RefusalKind, epoch: u64) -> bool {
+fn note_refusal_streak(kind: RefusalKind, epoch: u64) -> u32 {
     let idx = kind.spin_index();
-    let should_wait = REFUSAL_SPIN.with(|cell| {
+    let streak = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
         let spin = &mut spins[idx];
         if spin.streak == 0 || spin.epoch != epoch {
             spin.epoch = epoch;
             spin.streak = 1;
-            false
         } else {
             spin.streak = spin.streak.saturating_add(1);
-            spin.streak > REFUSAL_SPIN_THRESHOLD
         }
+        spin.streak
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    should_wait
+    streak
 }
 
 fn refusal_park_from(val: Option<&str>) -> bool {
@@ -1393,7 +1410,7 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         return;
     }
     let epoch = kind.epoch();
-    if !bump_refusal_spin(kind, epoch) {
+    if note_refusal_streak(kind, epoch) <= REFUSAL_SPIN_THRESHOLD {
         return;
     }
     REFUSAL_SPIN_STREAKS.fetch_add(1, Relaxed);
@@ -1413,13 +1430,23 @@ fn backoff_refusal_with_park(kind: RefusalKind, park: bool) {
         return;
     }
     let epoch = kind.epoch();
-    if !bump_refusal_spin(kind, epoch) {
-        return;
+    let streak = note_refusal_streak(kind, epoch);
+    let wait_started;
+    match refusal_backoff(streak) {
+        RefusalBackoff::Spin => return,
+        RefusalBackoff::Yield => {
+            REFUSAL_SPIN_STREAKS.fetch_add(1, Relaxed);
+            REFUSAL_SPIN_WAITS.fetch_add(1, Relaxed);
+            wait_started = Instant::now();
+            std::thread::yield_now();
+        }
+        RefusalBackoff::Sleep(delay) => {
+            REFUSAL_SPIN_STREAKS.fetch_add(1, Relaxed);
+            REFUSAL_SPIN_WAITS.fetch_add(1, Relaxed);
+            wait_started = Instant::now();
+            std::thread::sleep(delay);
+        }
     }
-    REFUSAL_SPIN_STREAKS.fetch_add(1, Relaxed);
-    REFUSAL_SPIN_WAITS.fetch_add(1, Relaxed);
-    let wait_started = Instant::now();
-    std::thread::yield_now();
     REFUSAL_SPIN_WAIT_US.fetch_add(wait_started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64, Relaxed);
 }
 
@@ -2098,10 +2125,10 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
-    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
-        return (budget + ELASTIC_STEP).min(most);
+    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget <= most {
+        return budget.saturating_add(ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    if budget > base && ((refused == 0 && calm >= ELASTIC_CALM) || card > target) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -2371,12 +2398,27 @@ mod auto_tests {
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
+        // A briefly low process budget is floored at a quarter of the card, up to 1536 MiB.
+        assert_eq!(auto_stream_budget(0, 1 << 30, 8 << 30), 1536 << 20);
+        assert_eq!(auto_stream_budget(0, 1 << 30, 4 << 30), 1 << 30);
+        assert_eq!(auto_stream_budget(0, 0, 6 << 30), 2 << 30);
+        // At and above the physical gate, and with physical memory unknown,
         // nothing is asked for.
         assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn sustained_refusal_sleep_is_bounded() {
+        assert_eq!(refusal_backoff(16), RefusalBackoff::Spin);
+        for count in [17, 64] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Yield);
+        }
+        for count in [65, 100_000, u32::MAX] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Sleep(REFUSAL_BACKOFF));
+        }
     }
 }
 

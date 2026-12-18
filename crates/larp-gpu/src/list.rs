@@ -131,6 +131,9 @@ struct List {
     /// The title's waits for earlier work (pipeline sync 0x420) recorded
     /// since its last reset ([`sync_wait`]).
     syncs: std::sync::atomic::AtomicU32,
+    /// Acquire a closed spare host list on reset when `host` was deferred or
+    /// detached (`vodka W3-1`). Test hostless shells leave this false.
+    host_on_reset: bool,
     /// With `LARP_DEFER_LISTS=1`/`auto`, of a title's list: its calls written
     /// down ([`thin`]); it has no host list then.
     thin: thin::Front,
@@ -690,15 +693,17 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it. Leave `list.host` empty on the
+        // first detach (`vodka W3-1`): `reset` acquires a spare list only if
+        // needed, and repeat submissions without reset fall back to a spare.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.host.take().or_else(|| {
+            list.taken.load(std::sync::atomic::Ordering::Relaxed).then(spare_list).flatten()
+        }) else {
             continue;
         };
+        list.host_on_reset = true;
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
@@ -785,15 +790,16 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend(places.clone());
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it. Leave `list.host` empty on the
+        // first detach (`vodka W3-1`).
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.host.take().or_else(|| {
+            list.taken.load(std::sync::atomic::Ordering::Relaxed).then(spare_list).flatten()
+        }) else {
             continue;
         };
+        list.host_on_reset = true;
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -934,8 +940,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                     None
                 }
             }),
-            Made::Front => None,
-            Made::Back => spare_list(),
+            Made::Front | Made::Back => None,
         },
         state: {
             let mut state = crate::draw::State::default();
@@ -947,6 +952,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
         syncs: std::sync::atomic::AtomicU32::new(0),
+        host_on_reset: matches!(made, Made::Back),
         thin: thin::Front::default(),
     })
 }
@@ -1004,6 +1010,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
         list.syncs.store(0, std::sync::atomic::Ordering::Relaxed);
+        if list.host.is_none() && list.host_on_reset {
+            list.host = spare_list();
+        }
     }
     with_state(this, |host, state| {
         host.reset();
@@ -3035,3 +3044,21 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod lazy_spare_tests {
+    use super::*;
+
+    #[test]
+    fn back_shell_starts_hostless_until_reset() {
+        let back = boxed(0, std::ptr::null(), Made::Back);
+        assert!(back.host.is_none());
+        let this: This = (&raw const *back).cast();
+        // First detach on an unpopulated shell is a clean no-op without allocating a spare.
+        assert!(!back.taken.load(std::sync::atomic::Ordering::Relaxed));
+        let (detached, order) = detach(&[this]);
+        assert!(detached.is_empty());
+        assert!(order.is_empty());
+        assert!(back.host.is_none());
+    }
+}

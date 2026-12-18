@@ -311,6 +311,7 @@ fn take_mapped(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Hea
     crate::hostmem::heap_of_pieces(kind.place(), size);
     if kind.place() == crate::hostmem::Place::Card {
         crate::vramtrace::counted(size);
+        crate::residency::set_card_heap(device, &heap);
     }
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let span = if kind == Kind::Zeroed {
@@ -466,8 +467,15 @@ fn release(kind: usize, h: Heap) {
 }
 
 /// Once a second: releases each kind's spare heap that has stayed empty for
-/// [`spare_secs`] (module comment, "Heaps go back").
+/// [`spare_secs`] (module comment, "Heaps go back"), or immediately lets every
+/// empty card heap go when [`trim_idle_card_spare`] is requested after a paging stall.
 pub(crate) fn second() {
+    if crate::cardmem::take_urgent_trim() {
+        release_empty_card_heaps();
+        crate::host::trim_idle_list_buffers(true);
+    } else {
+        crate::host::trim_idle_list_buffers(false);
+    }
     let secs = spare_secs();
     if secs == 0 {
         return;
@@ -481,6 +489,38 @@ pub(crate) fn second() {
                     .as_ref()
                     .is_some_and(|h| h.empty() && h.empty_since.is_some_and(|t| t.elapsed().as_secs() >= secs));
                 if old && let Some(h) = pool.heaps[i].take() {
+                    pool.less_free(h.size);
+                    released.push((kind, h));
+                }
+            }
+        }
+    }
+    for (kind, h) in released {
+        release(kind, h);
+    }
+}
+
+/// Immediately releases every empty card heap after a paging stall
+/// (`crate::cardmem::take_urgent_trim`), called from `pressure_tick` with no lock held.
+pub(crate) fn trim_idle_card_spare() {
+    if crate::cardmem::take_urgent_trim() {
+        release_empty_card_heaps();
+        crate::host::trim_idle_list_buffers(true);
+    }
+}
+
+fn release_empty_card_heaps() {
+    let mut released = Vec::new();
+    {
+        let mut pools = pools();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            if !KIND_OF[kind].place().eq(&crate::hostmem::Place::Card) {
+                continue;
+            }
+            for i in 0..pool.heaps.len() {
+                if pool.heaps[i].as_ref().is_some_and(Heap::empty)
+                    && let Some(h) = pool.heaps[i].take()
+                {
                     pool.less_free(h.size);
                     released.push((kind, h));
                 }

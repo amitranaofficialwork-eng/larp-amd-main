@@ -95,6 +95,22 @@ pub(crate) fn set(object: &ID3D12Object, pool: Pool, place: Place) {
     }
 }
 
+/// Gives a placed card heap (`crate::heaps`) high residency priority so active
+/// RT structures, scratch, and indirect buffers are kept on-card ahead of cold textures.
+pub(crate) fn set_card_heap(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if !on() {
+        return;
+    }
+    let (Ok(dev1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) else {
+        return;
+    };
+    let priority = HIGH;
+    // SAFETY: one live heap pageable of `device`.
+    if unsafe { dev1.SetResidencyPriority(1, &Some(pageable), &priority) }.is_ok() {
+        SET.fetch_add(1, Relaxed);
+    }
+}
+
 /// Counts a failure and says the first.
 fn failed(pool: Pool, why: &str) {
     static SAID: AtomicBool = AtomicBool::new(false);

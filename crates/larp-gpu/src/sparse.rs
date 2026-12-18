@@ -78,14 +78,39 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 ///
-/// 30 s, not the 2 s it was: an unmap is an `UpdateTileMappings` on the
-/// graphics queue that every copy-queue send then waits for
-/// (`Host::copies_behind_tiles`), and at 2 s a structure freed and rebuilt, or
-/// a piece of streamed geometry released and taken again a few seconds later,
-/// paid two mappings and two cross-queue waits for it. Memory held for the
-/// extra half minute is memory the card's budget already counted while the
-/// chunk was mapped.
-const IDLE_US: u64 = 30_000_000;
+/// 30 s when calm to avoid UpdateTileMappings and cross-queue wait churn, dropping
+/// to 0.5 s under severe VRAM pressure (`level >= 3` or over DXGI budget, `vodka #3521`).
+const NORMAL_IDLE_US: u64 = 30_000_000;
+const PRESSURE_IDLE_US: u64 = 500_000;
+
+fn idle_timeout_for(level: u32, over_budget: impl FnOnce() -> bool) -> u64 {
+    if level >= 3 || over_budget() { PRESSURE_IDLE_US } else { NORMAL_IDLE_US }
+}
+
+fn idle_timeout_us() -> u64 {
+    idle_timeout_for(crate::cardmem::pressure_level(), || {
+        thread_local! {
+            static CALM: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+        }
+        let frame = crate::frame::current();
+        let now = crate::host::now_us();
+        if CALM.get().is_some_and(|(last, until)| frame == last && now < until) {
+            return false;
+        }
+        let over = crate::cardmem::figures().is_some_and(|f| f.over_budget());
+        if !over {
+            CALM.set(Some((frame, now + 50_000)));
+        }
+        over
+    })
+}
+
+fn idle_cutoff(now: u64, oldest: u64, timeout: impl FnOnce() -> u64) -> Option<u64> {
+    if now.saturating_sub(oldest) < PRESSURE_IDLE_US {
+        return None;
+    }
+    now.checked_sub(timeout()).filter(|&cutoff| oldest <= cutoff)
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,8 +492,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         if k.mapped {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
-            if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+            if idle.len() == 1 {
+                NEXT_IDLE_US.store(now, Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -489,23 +514,19 @@ struct Op {
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
-/// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
+/// [`idle_timeout_us`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
     let urgent = URGENT.load(Ordering::Acquire);
-    let now = if urgent {
-        crate::host::now_us()
-    } else {
-        let next = NEXT_IDLE_US.load(Ordering::Acquire);
-        if next == u64::MAX {
-            return;
-        }
-        let now = crate::host::now_us();
-        if now < next {
-            return;
-        }
-        now
-    };
+    let oldest = NEXT_IDLE_US.load(Ordering::Acquire);
+    if !urgent && oldest == u64::MAX {
+        return;
+    }
+    let now = crate::host::now_us();
+    let cutoff = idle_cutoff(now, oldest, idle_timeout_us);
+    if !urgent && cutoff.is_none() {
+        return;
+    }
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -536,7 +557,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if cutoff.is_none_or(|last| at > last) {
                 break;
             }
             idle.pop_front();
@@ -570,10 +591,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             ended.push(e.resource);
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
-        NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
-            Ordering::Release,
-        );
+        NEXT_IDLE_US.store(idle.front().map_or(u64::MAX, |&(at, _, _)| at), Ordering::Release);
     }
     // The copy queue writes other chunks of the pieces' buffers while the graphics queue maps
     // or unmaps theirs. D3D12's debug layer calls a mapping of a resource while another queue
@@ -744,7 +762,29 @@ mod span_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs};
+    use super::{NORMAL_IDLE_US, PRESSURE_IDLE_US, TileRun, coalesce_runs, idle_cutoff, idle_timeout_for};
+
+    #[test]
+    fn sparse_idle_timeout_shortens_under_over_budget_pressure() {
+        assert_eq!(idle_timeout_for(0, || false), NORMAL_IDLE_US);
+        assert_eq!(idle_timeout_for(2, || false), NORMAL_IDLE_US);
+        assert_eq!(idle_timeout_for(0, || true), PRESSURE_IDLE_US);
+        assert_eq!(idle_timeout_for(3, || unreachable!()), PRESSURE_IDLE_US);
+        assert_eq!(idle_timeout_for(4, || unreachable!()), PRESSURE_IDLE_US);
+    }
+
+    #[test]
+    fn pending_idle_wake_tracks_pressure_without_requeueing() {
+        let at = 100;
+        assert_eq!(idle_cutoff(at + PRESSURE_IDLE_US - 1, at, || unreachable!()), None);
+        assert_eq!(idle_cutoff(at + NORMAL_IDLE_US, u64::MAX, || unreachable!()), None);
+        let cutoff = |age, over| idle_cutoff(at + age, at, || idle_timeout_for(2, || over));
+        assert_eq!(cutoff(PRESSURE_IDLE_US, false), None);
+        assert_eq!(cutoff(PRESSURE_IDLE_US, true), Some(at));
+        assert_eq!(cutoff(NORMAL_IDLE_US - 1, false), None);
+        assert_eq!(cutoff(NORMAL_IDLE_US, false), Some(at));
+        assert_eq!(cutoff(NORMAL_IDLE_US, true), Some(at + NORMAL_IDLE_US - PRESSURE_IDLE_US));
+    }
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {
