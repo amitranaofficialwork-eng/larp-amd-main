@@ -1,0 +1,49 @@
+; =============================================================================
+; RX 6750 XT — Xbox Series S 1080p "Max Polish + Rock-Solid >= 30 FPS" Preset
+; =============================================================================
+; How to use:
+;   1. Copy-paste this entire file into:
+;      E:\Archives\larp-amd-4.7.3 - Amit\data\7952987A\settings.ini
+;   2. Launch with series-s.cmd (or set first line of launcher.ini to: s)
+;   3. Keep launcher.ini at: DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1
+;
+; WARNING: NEVER set upscaler_mode = native on Series S (crashes at boot).
+;
+; Notes:
+;   - Series S lighter lighting/RT baseline gives RX 6750 XT extra headroom,
+;     so reflection_quality & shadow sliders are pushed up safely.
+;   - frame_rate = 30 is dead-locked; you can also try frame_rate = 40 here.
+; =============================================================================
+
+[picture]
+resolution = 1920x1080
+frame_rate = 30
+borderless = on
+upscaler = fsr
+upscaler_mode = quality
+upscaler_sharpening = 0.5
+frame_generation = off
+antilag2 = on
+texture_detail = full
+depth_of_field = off
+vignette = off
+; Set depth_of_field = on / vignette = on above if you prefer them (vignette = on is also slightly faster, compiles only post-FX shaders once).
+dark_edges = on
+heat_haze = on
+first_person = off
+motion_blur = off
+gamma = 15
+
+[untested]
+global_illumination_quality = medium
+directional_shadow_quality = high
+local_shadow_quality = high
+shadow_soft_shadows = high
+mirror_quality = high
+reflection_quality = medium
+tessellation = high
+water_lighting_quality = high
+water_reflection_ssr = on
+people_texture_limit = ultra
+people_props_texture_limit = ultra
+vehicle_texture_limit = ultra

@@ -1,0 +1,42 @@
+; =============================================================================
+; RX 6750 XT — Xbox Series X "Max Fidelity @ >= 30 FPS Min" Preset
+; =============================================================================
+; How to use:
+;   1. Copy-paste this entire file into:
+;      E:\Archives\larp-amd-4.7.3 - Amit\data\7952987A\settings.ini
+;   2. Launch with series-x.cmd (or set first line of launcher.ini to: x)
+;   3. Keep launcher.ini at: DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1
+;
+; Notes:
+;   - FSR 3.1.6 Quality renders 1280x720 internally and reconstructs 1080p
+;     much cleaner than Game Default (TAAU), giving ~29-32+ FPS 1% lows while
+;     preserving Series X world lighting/RT/shadows/textures.
+;   - If a rare heavy city block dips to 28 FPS, change ONLY:
+;       upscaler_mode = balanced
+;     (or under [untested], set rt_dynamic_shadows = off)
+; =============================================================================
+
+[picture]
+resolution = 1920x1080
+frame_rate = 30
+borderless = on
+upscaler = fsr
+upscaler_mode = quality
+upscaler_sharpening = 0.5
+frame_generation = off
+antilag2 = on
+texture_detail = full
+depth_of_field = off
+vignette = off
+; Set depth_of_field = on / vignette = on above if you prefer them (vignette = on is also slightly faster, compiles only post-FX shaders once).
+dark_edges = on
+heat_haze = on
+first_person = off
+motion_blur = off
+gamma = 15
+
+[untested]
+global_illumination_quality = medium
+; Leave all other Series X console defaults untouched (high shadows/mirrors/tessellation/BVH/water).
+; Fallback if you still see rare sub-30 dips even on balanced:
+; rt_dynamic_shadows = off

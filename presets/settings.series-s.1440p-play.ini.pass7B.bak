@@ -1,0 +1,39 @@
+; =============================================================================
+; RX 6750 XT — Xbox Series S 1440p "Sharpest Image @ >= 30 FPS" Preset
+; =============================================================================
+; How to use:
+;   1. Copy-paste this entire file into:
+;      E:\Archives\larp-amd-4.7.3 - Amit\data\7952987A\settings.ini
+;   2. Launch with series-s.cmd (or set first line of launcher.ini to: s)
+;   3. In launcher.ini, change DISPLAY_SIZE=1920x1080 to:
+;        DISPLAY_SIZE=2560x1440
+;      (Remember to change it back to 1920x1080 for Series X benchmarking!)
+;
+; WARNING: NEVER set upscaler_mode = native on Series S (crashes at boot).
+;
+; Notes:
+;   - FSR 3.1.6 Quality renders 1712x960 internally and upscales to 1440p.
+;   - If any scene dips below 30 FPS, switch upscaler_mode = balanced (1488x832).
+; =============================================================================
+
+[picture]
+resolution = 2560x1440
+frame_rate = 30
+borderless = on
+upscaler = fsr
+upscaler_mode = quality
+upscaler_sharpening = 0.5
+frame_generation = off
+antilag2 = on
+texture_detail = full
+depth_of_field = off
+vignette = off
+; Set depth_of_field = on / vignette = on above if you prefer them (vignette = on is also slightly faster, compiles only post-FX shaders once).
+dark_edges = on
+heat_haze = on
+first_person = off
+motion_blur = off
+gamma = 15
+
+[untested]
+global_illumination_quality = medium
