@@ -1,100 +1,13 @@
-0);
-     |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-warning: static `HOOK_CROWD_CAP` is never used
-    --> apps\larp\src\hooks.rs:2759:8
-     |
-2759 | static HOOK_CROWD_CAP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits...
-     |        ^^^^^^^^^^^^^^
-
-warning: static `HOOK_CROWD` is never used
-    --> apps\larp\src\hooks.rs:2760:8
-     |
-2760 | static HOOK_CROWD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
-     |        ^^^^^^^^^^
-
-warning: static `HOOK_TRAFFIC` is never used
-    --> apps\larp\src\hooks.rs:2761:8
-     |
-2761 | static HOOK_TRAFFIC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1.0_f32.to_bits());
-     |        ^^^^^^^^^^^^
-
-warning: function `ped_desired_scale_hook` is never used
-    --> apps\larp\src\hooks.rs:2782:19
-     |
-2782 | pop_density_hook!(ped_desired_scale_hook, ORIG_PED_DESIRED_SCALE, HOOK_CROWD_CAP);
-     |                   ^^^^^^^^^^^^^^^^^^^^^^
-     |
-     = note: this warning originates in the macro `pop_density_hook` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-warning: function `ped_density_hook` is never used
-    --> apps\larp\src\hooks.rs:2783:19
-     |
-2783 | pop_density_hook!(ped_density_hook, ORIG_PED_DENSITY, HOOK_CROWD);  
-     |                   ^^^^^^^^^^^^^^^^
-     |
-     = note: this warning originates in the macro `pop_density_hook` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-warning: function `ped_scenario_density_hook` is never used
-    --> apps\larp\src\hooks.rs:2784:19
-     |
-2784 | pop_density_hook!(ped_scenario_density_hook, ORIG_PED_SCENARIO_DENSITY, HOOK_CROWD);
-     |                   ^^^^^^^^^^^^^^^^^^^^^^^^^
-     |
-     = note: this warning originates in the macro `pop_density_hook` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-warning: function `vehicle_density_hook` is never used
-    --> apps\larp\src\hooks.rs:2785:19
-     |
-2785 | pop_density_hook!(vehicle_density_hook, ORIG_VEHICLE_DENSITY, HOOK_TRAFFIC);
-     |                   ^^^^^^^^^^^^^^^^^^^^
-     |
-     = note: this warning originates in the macro `pop_density_hook` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-warning: function `vehicle_parked_density_hook` is never used
-    --> apps\larp\src\hooks.rs:2786:19
-     |
-2786 | pop_density_hook!(vehicle_parked_density_hook, ORIG_VEHICLE_PARKED_DENSITY, HOOK_TRAFFIC);
-     |                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
-     |
-     = note: this warning originates in the macro `pop_density_hook` (in Nightly builds, run with -Z macro-backtrace for more info)
-
-warning: function `install_population_group` is never used
-    --> apps\larp\src\hooks.rs:2788:4
-     |
-2788 | fn install_population_group(
-     |    ^^^^^^^^^^^^^^^^^^^^^^^^
-
-warning: function `population` is never used
-    --> apps\larp\src\hooks.rs:2800:8
-     |
-2800 | pub fn population(blake3_hex: &str, base: usize) {
-     |        ^^^^^^^^^^
-
-warning: function `mfg_loaded` is never used
-  --> apps\larp\src\mods.rs:15:8
-   |
-15 | pub fn mfg_loaded() -> bool {
-   |        ^^^^^^^^^^
-
-warning: `larp` (bin "larp") generated 19 warnings
-    Finished `release` profile [optimized + debuginfo] target(s) in 0.89s  
-PS C:\Users\amitk\Downloads\larp-amd-main> 
- *  History restored 
-
-PS C:\Users\amitk\Downloads\larp-amd-main> 
- *  History restored 
-
 PS C:\Users\amitk\Downloads\larp-amd-main> git fetch origin --prune      
-remote: Enumerating objects: 123, done.
-remote: Counting objects: 100% (123/123), done.
-remote: Compressing objects: 100% (8/8), done.
-remote: Total 65 (delta 56), reused 65 (delta 56), pack-reused 0 (from 0)  
-Unpacking objects: 100% (65/65), 65.62 KiB | 201.00 KiB/s, done.
+remote: Enumerating objects: 36, done.
+remote: Counting objects: 100% (36/36), done.
+remote: Compressing objects: 100% (2/2), done.
+remote: Total 19 (delta 16), reused 19 (delta 16), pack-reused 0 (from 0)  
+Unpacking objects: 100% (19/19), 4.68 KiB | 52.00 KiB/s, done.
 From https://github.com/amitranaofficialwork-eng/larp-amd-main
-   7bcee5f..166cff7  master     -> origin/master
+   ce33d30..6a98eb3  master     -> origin/master
 PS C:\Users\amitk\Downloads\larp-amd-main> git reset --hard origin/master
-HEAD is now at 166cff7 perf(gpu,shader,launcher): land Pass 15/16 RDNA2 upstream merges, PS5 Pro presets & Presets UI
+HEAD is now at 6a98eb3 fix(shader,larp): fix Inst.flags & fold_limits borrow errors and add LARP_HAIR_TILE_SHADOWS
 PS C:\Users\amitk\Downloads\larp-amd-main> git clean -fd                 
 PS C:\Users\amitk\Downloads\larp-amd-main> cargo build --release -p larp 
    Compiling larp-shader v0.1.0 (C:\Users\amitk\Downloads\larp-amd-main\crates\larp-shader)
@@ -112,49 +25,215 @@ warning: unnecessary `unsafe` block
 1765 |         let (out0, out1_store) = unsafe {
      |                                  ^^^^^^ unnecessary `unsafe` block  
 
-   Compiling larp-gpu v0.1.0 (C:\Users\amitk\Downloads\larp-amd-main\crates\larp-gpu)
 warning: `larp-formats` (lib) generated 2 warnings
-   Compiling larp-game v0.1.0 (C:\Users\amitk\Downloads\larp-amd-main\crates\larp-game)
-warning: larp-shader@0.1.0: larp-shader: translation-manifest.txt is not for these sources; the shader cache keys on the sources (run the check tool, larp-gpu shader_manifest, before a release)
-error[E0063]: missing field `flags` in initializer of `bitcode::Inst`      
-   --> crates\larp-shader\src\emit\bitcode\tails.rs:473:33
-    |
-473 |                 self.insts.push(Inst { ty, op });
-    |                                 ^^^^ missing `flags`
-
 warning: larp-gpu@0.1.0: larp-gpu: the translation manifest is not for this shader_cache.rs; the shader cache keys on the sources (run the check tool, shader_manifest, before a release)
-warning: unused variable: `c`
-    --> crates\larp-shader\src\emit\lower.rs:6346:13
-     |
-6346 |         let c = self.cur;
-     |             ^ help: if this is intentional, prefix it with an underscore: `_c`
-     |
-     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
-
-warning: unused variable: `c`
-    --> crates\larp-shader\src\emit\lower.rs:6690:13
-     |
-6690 |         let c = self.cur;
-     |             ^ help: if this is intentional, prefix it with an underscore: `_c`
-
-error[E0502]: cannot borrow `self.folded` as mutable because it is also borrowed as immutable
-     --> crates\larp-shader\src\emit\lower.rs:17540:17
-      |
-17484 | ...s_loop_exit_latch = |q: usize| {
-      |                        ---------- immutable borrow occurs here     
-...
-17490 | ...           (taken == q && self.folded_latch(from, taken, not_taken).is_some())
-      |                              ---- first borrow occurs due to use of `*self` in closure
-...
-17515 | ...       .all(|&q| st.exits[q] == LaneExit::Jump(h) && !is_loop_exit_latch(q))
-      |                                                          ------------------ immutable borrow later captured here by closure
-...
-17540 | ...   self.folded.insert(e, (h, out));
-      |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ mutable borrow occurs here   
-
-Some errors have detailed explanations: E0063, E0502.
-For more information about an error, try `rustc --explain E0063`.
-warning: `larp-shader` (lib) generated 2 warnings
 warning: larp-shader@0.1.0: larp-shader: translation-manifest.txt is not for these sources; the shader cache keys on the sources (run the check tool, larp-gpu shader_manifest, before a release)
-error: could not compile `larp-shader` (lib) due to 2 previous errors; 2 warnings emitted
+warning: method `existing_dx_op` is never used
+   --> crates\larp-shader\src\emit\bitcode.rs:791:19
+    |
+330 | impl Module {
+    | ----------- method in this implementation
+...
+791 |     pub(crate) fn existing_dx_op(
+    |                   ^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default 
+
+warning: function `cse_local_choice` is never used
+     --> crates\larp-shader\src\emit\bitcode\opt.rs:15035:4
+      |
+15035 | fn cse_local_choice(value: Option<&str>, rdna2_default: bool) -... 
+      |    ^^^^^^^^^^^^^^^^
+
+warning: function `legacy_product` is never used
+  --> crates\larp-shader\src\emit\lower.rs:40:4
+   |
+40 | fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: ... 
+   |    ^^^^^^^^^^^^^^
+
+warning: function `emit_float_class` is never used
+   --> crates\larp-shader\src\emit\lower.rs:114:15
+    |
+114 | pub(super) fn emit_float_class(
+    |               ^^^^^^^^^^^^^^^^
+
+warning: function `f32_class_test` is never used
+   --> crates\larp-shader\src\emit\lower.rs:187:4
+    |
+187 | fn f32_class_test(s: &mut Shader, block: usize, x: V, mask: u32) ... 
+    |    ^^^^^^^^^^^^^^
+
+warning: fields `rpo`, `idom`, and `succ` are never read
+   --> crates\larp-shader\src\emit\lower.rs:586:5
+    |
+585 | struct UniformJoins {
+    |        ------------ fields in this struct
+586 |     rpo: Vec<usize>,
+    |     ^^^
+587 |     idom: Vec<usize>,
+    |     ^^^^
+588 |     succ: Vec<Vec<usize>>,
+    |     ^^^^
+
+warning: method `is_uniform_join` is never used
+   --> crates\larp-shader\src\emit\lower.rs:916:8
+    |
+594 | impl UniformJoins {
+    | ----------------- method in this implementation
+...
+916 |     fn is_uniform_join(&self, p: &Program, st: &Structured, join:... 
+    |        ^^^^^^^^^^^^^^^
+
+warning: fields `joined_alike_memo` and `has_class_check` are never read   
+    --> crates\larp-shader\src\emit\lower.rs:1346:5
+     |
+1219 | struct Lower<'a> {
+     |        ----- fields in this struct
+...
+1346 |     joined_alike_memo: std::cell::RefCell<HashMap<(*const Source... 
+     |     ^^^^^^^^^^^^^^^^^
+...
+1509 |     has_class_check: bool,
+     |     ^^^^^^^^^^^^^^^
+
+warning: methods `collect_split_preds` and `joined_alike_at` are never used
+     --> crates\larp-shader\src\emit\lower.rs:11167:8
+      |
+ 3889 | impl<'a> Lower<'a> {
+      | ------------------ methods in this implementation
+...
+11167 |     fn collect_split_preds(
+      |        ^^^^^^^^^^^^^^^^^^^
+...
+11198 |     fn joined_alike_at(&self, src: &Source, at_block: usize) ->... 
+      |        ^^^^^^^^^^^^^^^
+
+warning: function `without_stall_guard` is never used
+    --> crates\larp-shader\src\ir.rs:1095:15
+     |
+1095 | pub(crate) fn without_stall_guard<R>(f: impl FnOnce() -> R) -> (... 
+     |               ^^^^^^^^^^^^^^^^^^^
+
+warning: function `note_still_wide` is never used
+    --> crates\larp-shader\src\ir.rs:1103:15
+     |
+1103 | pub(crate) fn note_still_wide() {
+     |               ^^^^^^^^^^^^^^^
+
+   Compiling larp-gpu v0.1.0 (C:\Users\amitk\Downloads\larp-amd-main\crates\larp-gpu)
+warning: unused imports: `PreparedPanels` and `prepare`                    
+   --> crates\larp-gpu\src\overlay.rs:733:23
+    |
+733 | pub(crate) use copy::{PreparedPanels, prepare, record};
+    |                       ^^^^^^^^^^^^^^  ^^^^^^^
+    |
+    = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: `larp-shader` (lib) generated 11 warnings                         
+error[E0599]: no method named `flush_pending_barriers` found for reference `&HostList` in the current scope
+   --> crates\larp-gpu\src\indirect.rs:771:10
+    |
+771 |     list.flush_pending_barriers();
+    |          ^^^^^^^^^^^^^^^^^^^^^^ method not found in `&HostList`      
+
+warning: unused variable: `as_info`
+   --> crates\larp-gpu\src\hostmem.rs:422:54
+    |
+422 | ...; 2]>, passed: bool, as_info: bool) {
+    |                         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_as_info`
+    |
+    = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: value assigned to `version_desc` is never read
+   --> crates\larp-gpu\src\fsr.rs:256:13
+    |
+256 |             version_desc.header.next = &mut ov.header;
+    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `staged_here`
+    --> crates\larp-gpu\src\draw.rs:7669:13
+     |
+7669 |         let staged_here = staged_region.is_some();
+     |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_staged_here`
+
+error[E0382]: borrow of moved value: `text`
+    --> crates\larp-gpu\src\host.rs:2155:40
+     |
+2130 |     let mut text = what.to_string();
+     |         -------- move occurs because `text` has type `String`, which does not implement the `Copy` trait
+...
+2146 |                 |data| {
+     |                 ------ value moved into closure here
+2147 |                     let mut text = removal_text(text, &data, &la... 
+     |                                                 ---- variable moved due to use in closure
+...
+2155 |         finish_failure_log(Some(host), &mut text, false)
+     |                                        ^^^^^^^^^ value borrowed here after move
+     |
+note: consider changing this parameter type in function `removal_text` to borrow instead if owning the value isn't necessary
+    --> crates\larp-gpu\src\host.rs:2113:27
+     |
+2113 | fn removal_text(mut text: String, data: &str, notes: &str, reaso... 
+     |    ------------           ^^^^^^ this parameter takes ownership of the value
+     |    |
+     |    in this function
+help: consider cloning the value if the performance cost is acceptable     
+     |
+2147 |                     let mut text = removal_text(text.clone(), &data, &last_notes(runs), &reason);
+     |                                                     ++++++++        
+
+warning: unused variable: `waiting`
+     --> crates\larp-gpu\src\host.rs:11881:25
+      |
+11881 |                     let waiting = std::time::Instant::now();       
+      |                         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_waiting`
+
+warning: unused variable: `h_us`
+     --> crates\larp-gpu\src\host.rs:16018:13
+      |
+16018 |         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Orderi... 
+      |             ^^^^ help: if this is intentional, prefix it with an underscore: `_h_us`
+
+warning: unused variable: `frame_draws`
+     --> crates\larp-gpu\src\host.rs:16020:13
+      |
+16020 |         let frame_draws = drawn_now.saturating_sub(HITCH_DRAWN_... 
+      |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_frame_draws`
+
+warning: variable does not need to be mutable
+  --> crates\larp-gpu\src\overlay\painted\small.rs:25:9
+   |
+25 |     let mut group = |parts: &mut Vec<(String, bool, [u8; 3])>, lab... 
+   |         ----^^^^^
+   |         |
+   |         help: remove this `mut`
+   |
+   = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default 
+
+warning: unused variable: `range_flags`
+    --> crates\larp-gpu\src\pipeline\host.rs:1120:29
+     |
+1120 |                         let range_flags = if uav {
+     |                             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_range_flags`
+
+warning: unused variable: `desc_flags`
+    --> crates\larp-gpu\src\pipeline\host.rs:1176:25
+     |
+1176 |                     let desc_flags = if kind == D3D12_ROOT_PARAM... 
+     |                         ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_desc_flags`
+
+warning: unused variable: `copy_pool`
+    --> crates\larp-gpu\src\rt.rs:2893:13
+     |
+2893 |         let copy_pool = from_range.is_some() && range.is_some();    
+     |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_copy_pool`
+
+Some errors have detailed explanations: E0382, E0599.
+For more information about an error, try `rustc --explain E0382`.
+warning: `larp-gpu` (lib) generated 11 warnings
+warning: larp-gpu@0.1.0: larp-gpu: the translation manifest is not for this shader_cache.rs; the shader cache keys on the sources (run the check tool, shader_manifest, before a release)
+error: could not compile `larp-gpu` (lib) due to 2 previous errors; 11 warnings emitted
 PS C:\Users\amitk\Downloads\larp-amd-main> 
