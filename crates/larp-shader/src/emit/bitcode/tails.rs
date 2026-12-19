@@ -466,11 +466,10 @@ impl Module {
                 _ => v,
             };
             for &i in &body {
-                let mut op = self.insts[i as usize].op.clone();
+                let Inst { ty, mut op, flags } = self.insts[i as usize].clone();
                 map_operands(&mut op, |v| *v = mapped(&map, *v));
-                let ty = self.insts[i as usize].ty;
                 let new_id = self.insts.len() as u32;
-                self.insts.push(Inst { ty, op });
+                self.insts.push(Inst { ty, op, flags });
                 self.blocks[target].body.push(new_id);
                 map.insert(i, V::Inst(new_id));
             }

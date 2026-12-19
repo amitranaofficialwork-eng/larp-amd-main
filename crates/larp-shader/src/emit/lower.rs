@@ -6343,7 +6343,6 @@ impl<'a> Lower<'a> {
             // -0 < +0 on this device and driver.
             return r;
         }
-        let c = self.cur;
         if self.fast_fp() || host_float_bits() & 1 != 0 {
             return r;
         }
@@ -6687,7 +6686,6 @@ impl<'a> Lower<'a> {
                 return self.binary(36, raised, hi);
             }
         }
-        let c = self.cur;
         let lo = self.binary(36, a, b);
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
@@ -17481,22 +17479,22 @@ impl<'a> Lower<'a> {
             }
             b = up;
         };
-        let is_loop_exit_latch = |q: usize| {
-            let mut ps = p.blocks[q].preds.iter().copied().filter(|&x| self.block[x].is_some());
+        let is_loop_exit_latch = |this: &Self, q: usize| {
+            let mut ps = p.blocks[q].preds.iter().copied().filter(|&x| this.block[x].is_some());
             let Some(from) = ps.next() else { return false };
             ps.next().is_none()
                 && match st.exits[from] {
                     LaneExit::Branch { taken, not_taken, .. } => {
-                        (taken == q && self.folded_latch(from, taken, not_taken).is_some())
-                            || (not_taken == q && self.folded_latch(from, not_taken, taken).is_some())
+                        (taken == q && this.folded_latch(from, taken, not_taken).is_some())
+                            || (not_taken == q && this.folded_latch(from, not_taken, taken).is_some())
                     }
                     _ => false,
                 }
         };
-        let branch_uses_loop_exit = |e: usize| match st.exits[e] {
+        let branch_uses_loop_exit = |this: &Self, e: usize| match st.exits[e] {
             LaneExit::Branch { taken, not_taken, .. } => {
-                self.folded_latch(e, taken, not_taken).is_some()
-                    || self.folded_latch(e, not_taken, taken).is_some()
+                this.folded_latch(e, taken, not_taken).is_some()
+                    || this.folded_latch(e, not_taken, taken).is_some()
             }
             _ => false,
         };
@@ -17512,7 +17510,7 @@ impl<'a> Lower<'a> {
             if latches.is_empty()
                 || !latches
                     .iter()
-                    .all(|&q| st.exits[q] == LaneExit::Jump(h) && !is_loop_exit_latch(q))
+                    .all(|&q| st.exits[q] == LaneExit::Jump(h) && !is_loop_exit_latch(self, q))
             {
                 continue;
             }
@@ -17527,7 +17525,7 @@ impl<'a> Lower<'a> {
                 stack.extend(p.blocks[x].preds.iter().copied());
             }
             let way = (0..n)
-                .filter(|&e| body[e] && !self.folded.contains_key(&e) && !branch_uses_loop_exit(e))
+                .filter(|&e| body[e] && !self.folded.contains_key(&e) && !branch_uses_loop_exit(self, e))
                 .filter(|&e| latches.iter().all(|&q| dominates(e, q)))
                 .filter_map(|e| match st.exits[e] {
                     LaneExit::Branch { taken, not_taken, .. } if body[taken] != body[not_taken] => {
