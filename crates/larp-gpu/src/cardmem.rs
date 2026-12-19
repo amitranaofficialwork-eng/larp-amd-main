@@ -168,6 +168,20 @@ struct Look {
 }
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+// Separate from LOOKS, which is reset when statistics are logged (#4381).
+static SAMPLE: AtomicU64 = AtomicU64::new(0);
+
+/// Detect a new shared budget sample without taking `LOOK` on every texture release.
+pub(crate) fn sample_id() -> u64 {
+    SAMPLE.load(Relaxed)
+}
+
+/// Pair the sample and its ID under `LOOK`, including any refresh on this call.
+pub(crate) fn sampled_figures() -> (u64, Option<Figures>) {
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut l);
+    (sample_id(), l.figures)
+}
 
 /// The figures of this frame, the streamed textures' heaps' bytes at the look
 /// that gave them, and copies admitted by [`may_place`] since that sample.
@@ -191,6 +205,7 @@ fn refresh_look(l: &mut Look) {
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
+    SAMPLE.fetch_add(1, Relaxed);
     add(LOOKS, 1);
     if let Some(f) = l.figures {
         let old = PEAK_USED.fetch_max(f.used, Relaxed);

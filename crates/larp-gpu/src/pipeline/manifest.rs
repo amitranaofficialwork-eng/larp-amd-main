@@ -165,6 +165,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TRANSIENT_TABLE_CACHE",
     "LARP_RECORD_POOL",
     "LARP_HAIR_TILE_SHADOWS",
+    "LARP_STREAM_CEILING_MB",
+    "LARP_FRAME_CATCH_UP",
+    "LARP_WINDOW_FENCE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

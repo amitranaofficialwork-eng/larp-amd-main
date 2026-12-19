@@ -40,6 +40,15 @@ foreach ($preset in $all) {
         $script:presetLock30 = @{}
         $active = @($all | Where-Object { Preset-Active $_ })
         if ($active.Count -ne 1 -or $active[0].id -ne $preset.id) { throw "Active row mismatch for $($preset.id) (locked=$locked, matched=$($active.id -join ','))" }
+        if ($preset.cat -eq 'bench') {
+            if ($r.advanced -like '*HEAP_DIRECT_FAST=*' -or $r.advanced -like '*FRAME_CATCH_UP=*') {
+                throw "Benchmark preset $($preset.id) must stay untouched for A/B fairness"
+            }
+        } else {
+            if ($r.advanced -notlike '*HEAP_DIRECT_FAST=1*' -or $r.advanced -notlike '*FRAME_CATCH_UP=1*') {
+                throw "Play preset $($preset.id) missing HEAP_DIRECT_FAST=1 or FRAME_CATCH_UP=1"
+            }
+        }
         if ($preset.cat -eq 'fg') {
             if ($r.advanced -notlike '*EVEN_PACING=1*' -or $r.settings.frame_generation -ne '2x' -or
                 $r.settings.frame_generator -ne 'fsr' -or $r.settings.frame_rate -ne '30') {
@@ -60,7 +69,7 @@ foreach ($preset in $all) {
         $cases++
     }
 }
-foreach ($required in 'bench', 'timing_full', 'timing', 'ps5_pro_1440', 'ps5_pro_1440_quality', 'ps5_pro_1080', 'ps5_pro_1440_fg', 'x_refined_1440_fsr_fg', 'x_refined_1440_detail') {
+foreach ($required in 'bench', 'timing_full', 'timing', 'ps5_pro_1440', 'ps5_pro_1440_quality', 'ps5_pro_1080', 'ps5_pro_1440_fg', 'ps5_pro_1080_fg', 'x_refined_1440_fsr_fg', 'x_refined_1080_fsr_fg', 'x_refined_1440_detail') {
     if ($all.id -notcontains $required) { throw "Missing preset $required" }
 }
 "$cases preset states passed"

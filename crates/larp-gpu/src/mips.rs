@@ -2312,8 +2312,8 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: Option<u64>,
+    /// Frame and shared memory sample last used by [`Store::trim`].
+    looked: Option<(u64, u64)>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
     /// Optional short-lived keep protection to improve cache reuse.
@@ -2400,22 +2400,31 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// is kept. Reuse the limit until the frame or card sample changes,
+    /// enforcing it at every keep as a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
+        self.trim_at(crate::frame::current(), crate::cardmem::sample_id(), crate::cardmem::sampled_figures);
+    }
+
+    fn trim_at(
+        &mut self,
+        frame: u64,
+        sample: u64,
+        read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>),
+    ) {
         self.retain.gc(frame);
-        if self.looked == Some(frame) {
+        if self.looked == Some((frame, sample)) {
             self.trim_to_limit(frame);
             return;
         }
-        self.looked = Some(frame);
+        let (id, figures) = read();
+        self.looked = Some((frame, id));
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
             self.limit = 0;
             self.trim_to_limit(frame);
@@ -4697,5 +4706,23 @@ mod read_pool_tests {
         hosted.set_sent(1);
         let found = store.find(name, &desc, 0x1000);
         assert!(found.is_some_and(|(h, _)| std::sync::Arc::ptr_eq(&h, &hosted)));
+    }
+
+    #[test]
+    fn a_new_card_sample_rechecks_the_kept_limit_during_a_long_frame() {
+        use crate::cardmem::Figures;
+        let mut store = super::Store::default();
+        let card = |budget| Figures { budget, system: budget, used: 0 };
+        let limit = |budget| super::kept_limit_with_room(card(budget).target(), 0, super::kept_cap());
+
+        store.trim_at(10, 1, || (2, Some(card(16 << 30))));
+        assert_eq!(store.limit, limit(16 << 30));
+        store.trim_at(10, 2, || panic!("the same sample should reuse the limit"));
+        store.trim_at(10, 3, || (3, Some(card(3 << 30))));
+        assert_eq!(store.looked, Some((10, 3)));
+        assert_eq!(store.limit, limit(3 << 30));
+        store.trim_at(11, 3, || (4, Some(card(16 << 30))));
+        assert_eq!(store.looked, Some((11, 4)));
+        assert_eq!(store.limit, limit(16 << 30));
     }
 }

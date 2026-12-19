@@ -188,6 +188,21 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
+fn parse_catch_up(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+fn catch_up() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_catch_up(std::env::var("LARP_FRAME_CATCH_UP").ok().as_deref());
+        if enabled {
+            tracing::info!("frame pacing: LARP_FRAME_CATCH_UP=1, short waits can take the latest missed tick");
+        }
+        enabled
+    })
+}
+
 /// The next tick after now and after the last one a wait for `kind` ended
 /// on (an event happens once per tick: a wait woken a little early must not
 /// let the next one end on the same tick), and how long until it.
@@ -246,7 +261,7 @@ pub(crate) extern "system" fn wait(
         let begun = *LAST_BEGIN.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         wait = begun.map_or(Duration::ZERO, |b| (b + clock_interval()).saturating_duration_since(now));
-    } else if limit >= wait
+    } else if (catch_up() || limit >= wait)
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
@@ -373,5 +388,16 @@ mod tests {
 
         apply_live_fps(None);
         FRAME.store(saved_frame, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn parse_catch_up_recognizes_explicit_opt_in() {
+        assert!(!parse_catch_up(None));
+        assert!(!parse_catch_up(Some("")));
+        assert!(!parse_catch_up(Some("0")));
+        assert!(!parse_catch_up(Some("off")));
+        assert!(parse_catch_up(Some("1")));
+        assert!(parse_catch_up(Some(" 1 ")));
+        assert!(parse_catch_up(Some("on")));
     }
 }

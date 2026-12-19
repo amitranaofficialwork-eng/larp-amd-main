@@ -1479,6 +1479,8 @@ function Preset-List {
         foreach ($pt in $parts) { foreach ($k in $pt.Keys) { $out[$k] = $pt[$k] } }
         $out
     }
+    $playAdv = { param([string]$sz) "NO_MODS=1; DISPLAY_SIZE=$sz; HEAP_DIRECT=1; HEAP_DIRECT_FAST=1; FRAME_CATCH_UP=1; ANISOTROPY=16" }
+    $fgAdv = { param([string]$sz) "NO_MODS=1; DISPLAY_SIZE=$sz; HEAP_DIRECT=1; HEAP_DIRECT_FAST=1; FRAME_CATCH_UP=1; ANISOTROPY=16; EVEN_PACING=1" }
     $m = [char]0xB7
     @(
         # --- PS5 Pro (High RT & Ultra BVH on Series X pools) ---
@@ -1493,7 +1495,7 @@ function Preset-List {
             name = '1440p Balanced'
             about = 'PS5 Pro lighting tier: High RT GI & reflections, Ultra BVH, RT sun/distant/dynamic shadows and High water/hair at PSSR-like 1440p Balanced scale.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced' }))
         },
@@ -1508,7 +1510,7 @@ function Preset-List {
             name = '1440p Quality'
             about = '960p internal to 1440p with full PS5 Pro High RT GI/reflections & Ultra BVH. Sharper image; enable VRAM Saver on 12 GB cards.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
         },
@@ -1523,7 +1525,7 @@ function Preset-List {
             name = '1080p Quality'
             about = '720p internal to 1080p with full PS5 Pro High RT GI, Ultra BVH and ray-traced shadows. Highest native framerate in the PS5 Pro tier.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '1920x1080')
             hdr = 'on'
             settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
         },
@@ -1538,9 +1540,9 @@ function Preset-List {
             defer_lists = 'on'
             group = "Refined $m High FPS & Smooth Frametime"
             name = '1440p Balanced'
-            about = 'Best everyday balance for RX 6750 XT 12 GB. FSR Balanced at 1440p, 1.0x streaming distance, 16x AF and native DXGI VRAM headroom.'
+            about = 'Best raw balance for RX 6750 XT 12 GB without FG. FSR Balanced at 1440p, 1.0x streaming distance, 16x AF and 64-stripe ReBAR fast path.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced' }))
         },
@@ -1555,7 +1557,7 @@ function Preset-List {
             name = '1440p Medium Reflections'
             about = '1440p Balanced with Medium reflections instead of Series X default to trim ray-tracing cost on wet roads and dense city traffic.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced'; reflection_quality = 'medium' }))
         },
@@ -1570,7 +1572,7 @@ function Preset-List {
             name = '1080p Quality'
             about = '720p internal to 1080p with Series X lighting and reflections. Highest Series X native framerate for demanding downtown scenes.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '1920x1080')
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
         },
@@ -1585,7 +1587,7 @@ function Preset-List {
             name = '1440p Extended Detail'
             about = 'Optional 1.5x texture & object distance with 0.6 sharpening at 1440p Balanced. Higher streaming and CPU draw load than 1.0x profiles.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{
                 resolution = '2560x1440'; upscaler_mode = 'balanced'; upscaler_sharpening = '0.6'
@@ -1596,14 +1598,14 @@ function Preset-List {
             id = 's_refined_1440'
             cat = 'refined'
             tier = 'SERIES S'
-            badge = 'LOW VRAM'
+            badge = '8-10 GB GPU'
             canLock = $true
             defer_lists = 'on'
             group = "Refined $m High FPS & Smooth Frametime"
             name = '1440p Quality (S Pools)'
-            about = '960p internal to 1440p on lighter Series S memory pools with Medium shadows/reflections and High mirrors, water and tessellation.'
+            about = '960p internal to 1440p on smaller 3977 MB Series S pools for 8-10 GB GPUs. On 12 GB RX 6750 XT prefer Series X presets.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, $sRefinedExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
         },
@@ -1611,19 +1613,37 @@ function Preset-List {
             id = 's_refined_1080'
             cat = 'refined'
             tier = 'SERIES S'
-            badge = 'MAX MARGIN'
+            badge = '8-10 GB GPU'
             canLock = $true
             defer_lists = 'on'
             group = "Refined $m High FPS & Smooth Frametime"
             name = '1080p Quality (S Pools)'
-            about = '720p internal to 1080p with Medium shadows/reflections and High mirrors/water. Largest VRAM & GPU headroom for 8-12 GB cards.'
+            about = '720p internal to 1080p on smaller 3977 MB Series S pools for 8-10 GB GPUs. On 12 GB RX 6750 XT prefer Series X presets to avoid pool ceiling.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '1920x1080')
             hdr = 'on'
             settings = (& $merge @($playCommon, $sRefinedExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
         },
 
         # --- Frame Generation (FSR 2x) ---
+        [ordered]@{
+            id = 'x_refined_1440_fsr_fg'
+            cat = 'fg'
+            tier = 'SERIES X'
+            badge = 'BEST 4K/60'
+            canLock = $false
+            defer_lists = 'on'
+            group = "Frame Generation $m FSR 2x (30 -> 60 Output)"
+            name = "Series X $m 1440p Balanced + 2x FG"
+            about = 'Best graphics + 60 FPS balance on 4K/1440p displays for RX 6750 XT 12 GB: crisp 1440p HDR, Series X pools, locked 30 base -> 60 FPS FSR 2x FG.'
+            console = 'x'
+            baseAdv = (& $fgAdv '2560x1440')
+            hdr = 'on'
+            settings = (& $merge @($playCommon, [ordered]@{
+                resolution = '2560x1440'; frame_rate = '30'; upscaler_mode = 'balanced'
+                frame_generation = '2x'; frame_generator = 'fsr'
+            }))
+        },
         [ordered]@{
             id = 'ps5_pro_1440_fg'
             cat = 'fg'
@@ -1633,9 +1653,9 @@ function Preset-List {
             defer_lists = 'on'
             group = "Frame Generation $m FSR 2x (30 -> 60 Output)"
             name = "PS5 Pro $m 1440p Balanced + 2x FG"
-            about = 'Steady 30 FPS even-paced base with FSR 2x interpolation (60 FPS output) and full PS5 Pro High RT GI/reflections & Ultra BVH.'
+            about = '30 FPS even-paced base with FSR 2x interpolation (60 FPS output) and full PS5 Pro High RT GI/reflections & Ultra BVH.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; EVEN_PACING=1'
+            baseAdv = (& $fgAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{
                 resolution = '2560x1440'; frame_rate = '30'; upscaler_mode = 'balanced'
@@ -1643,20 +1663,38 @@ function Preset-List {
             }))
         },
         [ordered]@{
-            id = 'x_refined_1440_fsr_fg'
+            id = 'ps5_pro_1080_fg'
             cat = 'fg'
-            tier = 'SERIES X'
-            badge = 'FSR 2x FG'
+            tier = 'PS5 PRO'
+            badge = 'MAX RT + 60'
             canLock = $false
             defer_lists = 'on'
             group = "Frame Generation $m FSR 2x (30 -> 60 Output)"
-            name = "Series X $m 1440p Balanced + 2x FG"
-            about = 'Steady 30 FPS even-paced base with FSR 2x interpolation (60 FPS output) on Series X Refined settings. Lowest GPU load for 60 Hz smoothness.'
+            name = "PS5 Pro $m 1080p Quality + 2x FG"
+            about = 'Full PS5 Pro High RT GI/reflections & Ultra BVH at 720p->1080p so RX 6750 XT holds 30 base with extra GPU margin -> locked 60 FPS FSR 2x FG.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; EVEN_PACING=1'
+            baseAdv = (& $fgAdv '1920x1080')
+            hdr = 'on'
+            settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{
+                resolution = '1920x1080'; frame_rate = '30'; upscaler_mode = 'quality'
+                frame_generation = '2x'; frame_generator = 'fsr'
+            }))
+        },
+        [ordered]@{
+            id = 'x_refined_1080_fsr_fg'
+            cat = 'fg'
+            tier = 'SERIES X'
+            badge = 'ULTRA SMOOTH'
+            canLock = $false
+            defer_lists = 'on'
+            group = "Frame Generation $m FSR 2x (30 -> 60 Output)"
+            name = "Series X $m 1080p Quality + 2x FG"
+            about = 'Maximum GPU & frametime margin: 720p->1080p Series X lighting at rock-solid 30 base -> 60 FPS FSR 2x FG even in 10,000+ draw downtown scenes.'
+            console = 'x'
+            baseAdv = (& $fgAdv '1920x1080')
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{
-                resolution = '2560x1440'; frame_rate = '30'; upscaler_mode = 'balanced'
+                resolution = '1920x1080'; frame_rate = '30'; upscaler_mode = 'quality'
                 frame_generation = '2x'; frame_generator = 'fsr'
             }))
         },
@@ -1673,7 +1711,7 @@ function Preset-List {
             name = '1440p Quality'
             about = '960p internal to 1440p with full Series X lighting and reflections. Sharper fine detail than Balanced at higher pixel shading cost.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
         },
@@ -1688,7 +1726,7 @@ function Preset-List {
             name = '1080p Native AA'
             about = 'Full 1920x1080 1:1 internal render with FSR Native AA anti-aliasing and Series X lighting. Zero upscaling softness on 1080p displays.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '1920x1080')
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'native' }))
         },
@@ -1703,7 +1741,7 @@ function Preset-List {
             name = '4K Quality'
             about = '1440p internal to 3840x2160 with full Series X lighting. Heavy Infinity Cache / ROP workload on 12 GB cards - best for screenshots or Lock 30.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '3840x2160')
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '3840x2160'; upscaler_mode = 'quality' }))
         },
@@ -1718,7 +1756,7 @@ function Preset-List {
             name = '1440p Pristine (S Pools)'
             about = '960p internal to 1440p pairing lighter Series S RT/volumetrics with High shadows/mirrors/water/tessellation and Ultra character/vehicle textures.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '2560x1440')
             hdr = 'on'
             settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
         },
@@ -1733,7 +1771,7 @@ function Preset-List {
             name = '1080p Pristine (S Pools)'
             about = '720p internal to 1080p with upgraded High shadows/mirrors/tessellation/water and Ultra character & vehicle textures.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '1920x1080')
             hdr = 'on'
             settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
         },
@@ -1748,7 +1786,7 @@ function Preset-List {
             name = '4K Pristine (S Pools)'
             about = '1440p internal to 3840x2160 using lighter Series S pools to save VRAM while keeping High shadows/mirrors/water and Ultra textures.'
             console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; ANISOTROPY=16'
+            baseAdv = (& $playAdv '3840x2160')
             hdr = 'on'
             settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '3840x2160'; upscaler_mode = 'quality' }))
         },

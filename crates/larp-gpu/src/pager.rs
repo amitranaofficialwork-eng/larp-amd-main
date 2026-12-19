@@ -271,14 +271,34 @@ pub(crate) mod auto {
     }
 }
 
-/// The most the managed pool goes to: the title's own on a card of 14 GiB and more, else a third of the card's
-/// memory (at least the floor).
+/// The most the managed pool goes to: `LARP_STREAM_CEILING_MB` when explicitly
+/// set (clamped to `[floor, own]`), else the title's own on a card of 14 GiB
+/// and more, 7/16 of physical VRAM on 11..14 GiB cards (5,355 MB on 12,242 MB
+/// RX 6750 XT, avoiding artificial `blocked_ceiling` thrashing while
+/// [`auto::managed`] still enforces live `card + MANAGED_RESERVE <= target`
+/// every frame), and a third of physical VRAM on smaller cards.
 fn auto_ceiling(own: u64, floor: u64, physical: u64) -> u64 {
+    let explicit = std::env::var("LARP_STREAM_CEILING_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| mb > 0);
+    auto_ceiling_with(own, floor, physical, explicit)
+}
+
+fn auto_ceiling_with(own: u64, floor: u64, physical: u64, explicit_mb: Option<u64>) -> u64 {
     let own = own & !0xFFFF;
+    if let Some(mb) = explicit_mb {
+        return (mb << 20).max(floor).min(own) & !0xFFFF;
+    }
     if physical == 0 || physical >= (14 << 30) {
         return own;
     }
-    (physical / 3).max(floor).min(own) & !0xFFFF
+    let ratio = if physical >= (11 << 30) {
+        physical.saturating_mul(7) / 16
+    } else {
+        physical / 3
+    };
+    ratio.max(floor).min(own) & !0xFFFF
 }
 /// Whether the title is on a pause menu, the map or a front-end screen (`larp_hle` mousehook), registered with
 /// [`set_paused_probe`].
@@ -2489,12 +2509,16 @@ mod auto_tests {
         const MB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let (own, floor) = (6236 * MB, 3600 * MB);
-        assert_eq!(auto_ceiling(own, floor, 16 * GIB), own & !0xFFFF);
-        assert_eq!(auto_ceiling(own, floor, 0), own & !0xFFFF);
-        // 12 GiB: a third of it, 4096 MB.
-        assert_eq!(auto_ceiling(own, floor, 12 * GIB), 4096 * MB);
+        assert_eq!(auto_ceiling_with(own, floor, 16 * GIB, None), own & !0xFFFF);
+        assert_eq!(auto_ceiling_with(own, floor, 0, None), own & !0xFFFF);
+        // 12 GiB: 7/16 of physical VRAM (5,376 MB), guarded at runtime by live DXGI target.
+        assert_eq!(auto_ceiling_with(own, floor, 12 * GIB, None), 5376 * MB);
         // 10 GiB: a third is under the floor, which stands.
-        assert_eq!(auto_ceiling(own, floor, 10 * GIB), floor);
+        assert_eq!(auto_ceiling_with(own, floor, 10 * GIB, None), floor);
+        // Explicit LARP_STREAM_CEILING_MB override clamps cleanly to [floor, own].
+        assert_eq!(auto_ceiling_with(own, floor, 12 * GIB, Some(4800)), 4800 * MB);
+        assert_eq!(auto_ceiling_with(own, floor, 12 * GIB, Some(2000)), floor);
+        assert_eq!(auto_ceiling_with(own, floor, 12 * GIB, Some(9000)), own & !0xFFFF);
     }
 
     #[test]

@@ -6059,6 +6059,16 @@ impl State {
             })
         });
         list.bump_indirect_epoch();
+        // D3D12 takes at most 65,535 groups a dimension; more is an invalid
+        // call that can remove the device. X goes in parts where the shader
+        // reads a group base; else, and for Y and Z, it is cut to the limit.
+        let ([x, y, z], clamped) = clamp_direct_dispatch([x, y, z], p.group_base.is_some());
+        if clamped {
+            once!(
+                groups = format_args!("{:?}", asked),
+                "dispatch: over 65,535 groups in a dimension, cut to the limit"
+            );
+        }
         match p.group_base {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -9138,6 +9148,12 @@ impl State {
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        if needs_window_mask_wait(
+            p.stages.iter().map(|s| (s.shader.stage, &s.shader.hash)),
+            window_fence_enabled(),
+        ) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -10860,5 +10876,71 @@ mod wave12c_memo_tests {
         assert!(!a.cacheable_transient((10, 2), 99, &seen));
         a.words[0] = larp_shader::emit::CONSTANTS_IN_HEAP | 42;
         assert!(a.cacheable_transient((10, 2), 99, &seen));
+    }
+}
+
+/// A direct dispatch's groups within D3D12's 65,535 a dimension, and
+/// whether any were cut: X stays whole where it goes in parts (the pipeline
+/// reads a group base, [`State::dispatch`]).
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let limit = crate::indirect::PART;
+    let [x, y, z] = groups;
+    let out = [if has_group_base { x } else { x.min(limit) }, y.min(limit), z.min(limit)];
+    (out, out != groups)
+}
+
+/// Pixel shader hash for `PS_DistantWindowEmissivesDeferred` (#3340 / #4360).
+const WINDOW_MASK_PIXEL_HASH: &str = "a09dcf112c9345a7";
+
+fn window_fence_flag_on(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+fn needs_window_mask_wait<S1: AsRef<str>, S2: AsRef<str>>(
+    stages: impl IntoIterator<Item = (S1, S2)>,
+    enabled: bool,
+) -> bool {
+    enabled
+        && stages
+            .into_iter()
+            .any(|(stage, hash)| stage.as_ref() == "pixel" && hash.as_ref() == WINDOW_MASK_PIXEL_HASH)
+}
+
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_fence_flag_on(std::env::var("LARP_WINDOW_FENCE").ok().as_deref());
+        tracing::info!(
+            on,
+            "window mask: barrier before PS_DistantWindowEmissivesDeferred indirect draws (LARP_WINDOW_FENCE)"
+        );
+        on
+    })
+}
+
+#[cfg(test)]
+mod window_mask_and_dispatch_tests {
+    use super::{WINDOW_MASK_PIXEL_HASH, clamp_direct_dispatch, needs_window_mask_wait, window_fence_flag_on};
+
+    #[test]
+    fn direct_dispatches_stay_within_the_group_limit() {
+        let max = crate::indirect::PART;
+        assert_eq!(clamp_direct_dispatch([8, 4, 1], false), ([8, 4, 1], false));
+        assert_eq!(clamp_direct_dispatch([max + 1, 1, 1], false), ([max, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([max + 1, 1, 1], true), ([max + 1, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([1, max + 7, u32::MAX], true), ([1, max, max], true));
+    }
+
+    #[test]
+    fn window_mask_predicate_matches_only_target_pixel_shader_when_enabled() {
+        let target = [("mesh", "1111111111111111"), ("pixel", WINDOW_MASK_PIXEL_HASH)];
+        assert!(needs_window_mask_wait(target, true));
+        assert!(!needs_window_mask_wait(target, false));
+        assert!(!needs_window_mask_wait([("compute", WINDOW_MASK_PIXEL_HASH)], true));
+        assert!(!needs_window_mask_wait([("pixel", "0000000000000000")], true));
+        assert!(!needs_window_mask_wait(std::iter::empty::<(&str, &str)>(), true));
+        assert!(window_fence_flag_on(None));
+        assert!(window_fence_flag_on(Some("1")));
+        assert!(!window_fence_flag_on(Some("0")));
     }
 }
