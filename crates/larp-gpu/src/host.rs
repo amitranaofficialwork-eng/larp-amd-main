@@ -2134,7 +2134,7 @@ pub(crate) fn fail_runs(runs: &[&HostList], what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             let reason = e.to_string();
             let already_has_dred = has_dred_report(&text);
-            DRED.report(
+            return DRED.report(
                 DRED_WAIT,
                 || {
                     if dred_on() && !already_has_dred {
@@ -2150,7 +2150,7 @@ pub(crate) fn fail_runs(runs: &[&HostList], what: std::fmt::Arguments) -> ! {
                     crate::shader_cache::learn_from_removal(&stopped);
                     finish_failure_log(Some(host), &mut text, true)
                 },
-            )
+            );
         }
         finish_failure_log(Some(host), &mut text, false)
     }

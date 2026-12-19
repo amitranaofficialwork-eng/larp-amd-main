@@ -15032,6 +15032,7 @@ fn parse_cse_local_explicit(v: &str) -> (u8, Vec<u64>) {
     (mode, only)
 }
 
+#[cfg(test)]
 fn cse_local_choice(value: Option<&str>, rdna2_default: bool) -> (u8, Vec<u64>) {
     match value.map(str::trim).filter(|s| !s.is_empty()) {
         None => (u8::from(rdna2_default) * 2, Vec::new()),

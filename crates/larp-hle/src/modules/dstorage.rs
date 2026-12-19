@@ -2262,6 +2262,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             name: String::new(),
+            length: None,
             id: None,
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
@@ -2344,6 +2345,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             name: String::new(),
+            length: None,
             id: None,
         };
         assert!(state.reader().is_none());
