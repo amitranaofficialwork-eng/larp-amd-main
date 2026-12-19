@@ -1433,6 +1433,9 @@ struct Lower<'a> {
     stuck: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Loops whose back edges are jumps, tested against [`LOOP_LIMIT`] at a way out of their own
+    /// ([`Self::fold_limits`]): by IR block of that way out, `(header, exit_target)`.
+    folded: HashMap<usize, (usize, usize)>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -3126,7 +3129,7 @@ thread_local! {
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
-pub(super) fn host_is_amd() -> bool {
+pub fn host_is_amd() -> bool {
     #[cfg(test)]
     if let Some(amd) = TEST_HOST_AMD.get() {
         return amd;
@@ -3179,6 +3182,10 @@ static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// or RX 9000 card is not RDNA 2 even when an old driver offers no byte offset views (larp-amd #80).
 pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn host_is_rdna2() -> bool {
+    HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA4: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -4389,6 +4396,7 @@ impl<'a> Lower<'a> {
             latch_next: HashMap::new(),
             stuck: None,
             abort: None,
+            folded: HashMap::new(),
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
@@ -5052,6 +5060,7 @@ impl<'a> Lower<'a> {
         }
         self.cur = self.s.entry;
         self.find_sections();
+        self.fold_limits();
         self.inputs()?;
         if self.s.pixel && QUAD_MASK.get() {
             let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
@@ -17090,6 +17099,15 @@ impl<'a> Lower<'a> {
                 self.counters.get_mut(&t).expect("header").1.push((next, c));
                 Term::Br(self.block[t].expect("reachable"))
             }
+            LaneExit::Jump(t)
+                if self.counters.contains_key(&t)
+                    && self.rpo[t] <= self.rpo[b]
+                    && self.folded.values().any(|&(h, _)| h == t) =>
+            {
+                // The limit is tested where the loop leaves (`fold_limits`): count only.
+                let _ = self.count_iteration(t, pred::IULT);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -17226,6 +17244,22 @@ impl<'a> Lower<'a> {
                     self.s.m.bin(self.cur, Bin::Or, cond, stop)
                 } else {
                     cond
+                };
+                // A loop closed by a jump leaves here at the limit too (`fold_limits`): its
+                // count so far, against the limit, joins this way out's test.
+                let cond = match self.folded.get(&b).copied() {
+                    Some((h, out)) => {
+                        let (count, _) = self.counters[&h];
+                        let limit = self.iteration_limit();
+                        if out == taken {
+                            let stop = self.s.m.cmp(self.cur, pred::IUGE, count, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                        } else {
+                            let ok = self.s.m.cmp(self.cur, pred::IULT, count, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, ok)
+                        }
+                    }
+                    None => cond,
                 };
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
@@ -17409,6 +17443,103 @@ impl<'a> Lower<'a> {
             named => named,
         };
         self.s.m.i32(limit)
+    }
+
+    /// Loops closed by a jump (`s_branch` back to the header) not already routed by
+    /// [`Self::folded_latch`] (`LARP_LOOP_EXIT`) are tested against the limit at a dominating
+    /// exit branch of their own ([`Self::folded`]) instead of returning from the program via
+    /// [`Self::abort_block`]. By default (`LARP_LOOP_FOLD=barriers`) active in mesh and compute
+    /// programs containing `s_barrier`, where a stopped lane leaving early never reached the
+    /// group barrier and hung the GPU (`0x887A0006`). Adapted from MrEikka/jaxe v2026.12.18.5.
+    fn fold_limits(&mut self) {
+        let (p, st) = (self.x.p, self.x.st);
+        let barrier = || {
+            !self.s.pixel
+                && p.blocks
+                    .iter()
+                    .any(|blk| blk.insts.iter().any(|i| i.name() == "s_barrier"))
+        };
+        match super::loop_fold() {
+            super::LoopFold::Off => return,
+            super::LoopFold::Barriers if !barrier() => return,
+            super::LoopFold::Barriers | super::LoopFold::All => {}
+        }
+        let n = p.blocks.len();
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        let mut index = vec![usize::MAX; n];
+        for (i, &b) in order.iter().enumerate() {
+            index[b] = i;
+        }
+        let idom = crate::ir::idoms(&p.blocks, &order, &index);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                return true;
+            }
+            let up = idom[b];
+            if up == usize::MAX || up == b {
+                return false;
+            }
+            b = up;
+        };
+        let is_loop_exit_latch = |q: usize| {
+            let mut ps = p.blocks[q].preds.iter().copied().filter(|&x| self.block[x].is_some());
+            let Some(from) = ps.next() else { return false };
+            ps.next().is_none()
+                && match st.exits[from] {
+                    LaneExit::Branch { taken, not_taken, .. } => {
+                        (taken == q && self.folded_latch(from, taken, not_taken).is_some())
+                            || (not_taken == q && self.folded_latch(from, not_taken, taken).is_some())
+                    }
+                    _ => false,
+                }
+        };
+        let branch_uses_loop_exit = |e: usize| match st.exits[e] {
+            LaneExit::Branch { taken, not_taken, .. } => {
+                self.folded_latch(e, taken, not_taken).is_some()
+                    || self.folded_latch(e, not_taken, taken).is_some()
+            }
+            _ => false,
+        };
+        let mut headers: Vec<usize> = self.counters.keys().copied().collect();
+        headers.sort_unstable();
+        for h in headers {
+            let latches: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| index[q] != usize::MAX && index[h] <= index[q])
+                .collect();
+            if latches.is_empty()
+                || !latches
+                    .iter()
+                    .all(|&q| st.exits[q] == LaneExit::Jump(h) && !is_loop_exit_latch(q))
+            {
+                continue;
+            }
+            let mut body = vec![false; n];
+            body[h] = true;
+            let mut stack = latches.clone();
+            while let Some(x) = stack.pop() {
+                if body[x] || index[x] == usize::MAX {
+                    continue;
+                }
+                body[x] = true;
+                stack.extend(p.blocks[x].preds.iter().copied());
+            }
+            let way = (0..n)
+                .filter(|&e| body[e] && !self.folded.contains_key(&e) && !branch_uses_loop_exit(e))
+                .filter(|&e| latches.iter().all(|&q| dominates(e, q)))
+                .filter_map(|e| match st.exits[e] {
+                    LaneExit::Branch { taken, not_taken, .. } if body[taken] != body[not_taken] => {
+                        Some((e, if body[taken] { not_taken } else { taken }))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|&(e, _)| index[e]);
+            if let Some((e, out)) = way {
+                self.folded.insert(e, (h, out));
+            }
+        }
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.

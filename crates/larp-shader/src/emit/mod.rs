@@ -136,9 +136,11 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
+pub use bitcode::opt::cse_local_default_mode;
 pub use lower::{
-    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_float_bits, host_is_rdna4,
-    host_max_wave, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4,
+    bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_float_bits,
+    host_is_amd, host_is_rdna2, host_is_rdna4, host_max_wave, host_nvidia, host_uses_wave32, set_host_amd,
+    set_host_max_wave, set_host_nvidia, set_host_rdna2, set_host_rdna4,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -261,6 +263,64 @@ pub fn loop_exit() -> bool {
 pub fn join_edges() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+}
+
+/// `LARP_LOOP_TAILS`: duplicates side-entered join tails inside natural loops into each
+/// predecessor before latch unification, preventing AMD's `StructurizeCFG` from synthesizing
+/// path-ID state machines that pin compute shaders at 256 VGPRs and spill to scratch.
+/// Default on for Windows AMD hosts (`!on_wine() && lower::host_is_amd()`), overrideable via
+/// `LARP_LOOP_TAILS=0|1`.
+pub fn loop_tails() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_LOOP_TAILS").ok().as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "on" | "true" | "yes") => Some(true),
+        Some("0" | "off" | "none" | "false" | "no") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| !on_wine() && lower::host_is_amd())
+}
+
+/// `LARP_LOOP_FOLD`: which programs fold jump-closed loop iteration-limit tests into a
+/// dominating loop-exit branch (`lower::Lower::fold_limits`) rather than returning early via
+/// `abort_block`. Default `Barriers` (mesh/compute programs with `s_barrier`, preventing
+/// `0x887A0006` hangs when a lane hits `LOOP_LIMIT` before a group barrier).
+pub fn loop_fold() -> LoopFold {
+    static ASKED: std::sync::OnceLock<LoopFold> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| read_loop_fold(std::env::var("LARP_LOOP_FOLD").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoopFold {
+    Off = 0,
+    Barriers = 1,
+    All = 2,
+}
+
+fn read_loop_fold(value: Option<&str>) -> LoopFold {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "none" | "false" | "no") => LoopFold::Off,
+        Some("all" | "1" | "on" | "true" | "yes") => LoopFold::All,
+        _ => LoopFold::Barriers,
+    }
+}
+
+#[cfg(test)]
+mod loop_fold_tests {
+    use super::{LoopFold, read_loop_fold};
+
+    #[test]
+    fn barriers_unless_asked() {
+        for v in [None, Some(""), Some("barriers"), Some(" Barriers ")] {
+            assert_eq!(read_loop_fold(v), LoopFold::Barriers, "{v:?}");
+        }
+        assert_eq!(read_loop_fold(Some("junk")), LoopFold::Barriers);
+        for v in ["0", "OFF", "none"] {
+            assert_eq!(read_loop_fold(Some(v)), LoopFold::Off, "{v}");
+        }
+        for v in ["all", "1", "On"] {
+            assert_eq!(read_loop_fold(Some(v)), LoopFold::All, "{v}");
+        }
+    }
 }
 
 /// Use the host's float multiply for the legacy multiply family.
@@ -1471,13 +1531,7 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+            .map(|(n, &w)| StaticSampler::from_words_for(w, l.cmp_samplers >> n & 1 != 0))
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,

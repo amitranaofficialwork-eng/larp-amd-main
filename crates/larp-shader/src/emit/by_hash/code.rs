@@ -44,6 +44,68 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
     0x8100_0481, // +0x88 s_add_i32 s0, 1, s4 (src_pops_exiting_wave_id for the 1)
 ];
 &[
+    // CS_TemporalResolve2_Water (9a33a94e28209a2f). Nerr f73e22b, via aqu1nex
+    // (#533); ported from larp-more-better v0.6.3 (GPL-3.0-or-later). Full resolution dispatches four groups per tile. Half resolution
+    // still doubles coordinates.
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x88,
+        to: 0xe0,
+        every_host: true,
+        words: &[
+            0x9007_814B, // s7 = s75 >> 1 (half: 0, full: 1)
+            0x8F08_8107, // s8 = s7 << 1
+            0x9006_080A, // s6 = group >> s8
+            0x8111_C110, // s17 = s75 * s75 - 1
+            0x8711_110A, // s17 = group & s17
+            0x81E0_0781, // s96 = 1 - s7
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x1d0,
+        to: 0x1d8,
+        every_host: true,
+        words: &[
+            0x3402_1660, // v1 = v11 << s96
+            0x3400_1460, // v0 = v10 << s96
+        ],
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x11e8c,
+        to: 0x11ea8,
+        every_host: true,
+        words: &[
+            0x87EA_067E, // s_and_b64 vcc, exec, s[6:7]
+            0x7E1C_0F0E, // v_cvt_u32_f32 v14, v14
+            0x7E1E_0F0F, // v_cvt_u32_f32 v15, v15
+            0xBF87_002B, // s_cbranch_vccnz 0x11f48
+            0x2C1C_1C81, // v_lshrrev_b32 v14, 1, v14
+            0x2C1E_1E81, // v_lshrrev_b32 v15, 1, v15
+        ],
+    },
+    // At full resolution the three extra (+1,0), (0,+1), (+1,+1) half-res stores race
+    // adjacent lanes across tile boundaries; test s96 == 0 and branch to s_endpgm.
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x12f98,
+        to: 0x12f9c,
+        every_host: true,
+        words: &[0xBF06_8060], // s_cmp_eq_u32 s96, 0
+    },
+    Code {
+        len: 78528,
+        fnv: 0x50dd_1599_dd20_8467,
+        from: 0x13048,
+        to: 0x1304c,
+        every_host: true,
+        words: &[0xBF85_0062], // s_cbranch_scc1 0x131d4 (s_endpgm)
+    },
     // CS_DefragHeap_ComputeRelocations: thread groups of 128, two console waves, LDS.
     //
     // What the program does, between its `s_barrier`s (LDS offsets in bytes):
@@ -906,6 +968,48 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
             0xD76F_0006, // 6f94 v_lshl_or_b32 v6, v6, 2, v7 (v6, v7, 6, v6)
             0x041D_0506,
         ],
+    },
+    // CS_GenerateRayCoords (022eb4531da1421b): bounds-check padding tiles of the final
+    // 2x2 fog group so out-of-bounds screen-edge lanes exit before the atomic and store.
+    Code {
+        len: 2240,
+        fnv: 0x344d95a200f626b7,
+        every_host: true,
+        from: 0x708,
+        to: 0x718,
+        words: &[
+            0xBF88_002A,              // s_cbranch_execz 0x7b4 (same exit, after the last barrier)
+            0xF424_0318, 0xFA00_0B90, // s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
+            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d95a200f626b7,
+        every_host: true,
+        from: 0x750,
+        to: 0x75c,
+        words: include!("fog_tile_bounds.rs"),
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d95a200f626b7,
+        every_host: true,
+        from: 0x76c,
+        to: 0x780,
+        words: &[
+            0xD501_0002, 0x0011_0081, // v_cndmask_b32 v2, 1, 0, s4 (fold the list-select XOR)
+            0xD76F_0000, 0x0415_2100, // v_lshl_or_b32 v0, v0, 16, v5 (pack x:y)
+            0x7E02_0280,              // v_mov_b32 v1, 0 (unused output channel)
+        ],
+    },
+    Code {
+        len: 2240,
+        fnv: 0x344d95a200f626b7,
+        every_host: true,
+        from: 0x798,
+        to: 0x79c,
+        words: &[0x9304_0D0C], // s_mul_i32 s4, s12, s13 (the list stride)
     },
 ]
 }

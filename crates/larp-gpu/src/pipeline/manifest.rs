@@ -163,6 +163,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_COALESCE_MIXED_BARRIERS",
     "LARP_STAGED_MEMO",
     "LARP_TRANSIENT_TABLE_CACHE",
+    "LARP_RECORD_POOL",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

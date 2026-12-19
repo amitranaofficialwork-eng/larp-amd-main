@@ -39,21 +39,28 @@ foreach ($preset in $all) {
         foreach ($k in 'advanced','hdr','defer_lists') { $values["launcher:$k"] = $r[$k] }
         $script:presetLock30 = @{}
         $active = @($all | Where-Object { Preset-Active $_ })
-        if ($active.Count -ne 1 -or $active[0].id -ne $preset.id) { throw "Active row mismatch for $($preset.id)" }
-        $cap = if ($locked) { '30' } else { '60' }
-        if (($r.advanced -like '*EVEN_PACING=1*') -ne $locked -or $r.settings.frame_generation -ne 'off' -or
-            $r.settings.frame_rate -ne $cap -or ($preset.canLock -and $r.advanced -notlike '*VSYNC=1*')) {
-            throw "Pacing or presentation mismatch for $($preset.id)"
+        if ($active.Count -ne 1 -or $active[0].id -ne $preset.id) { throw "Active row mismatch for $($preset.id) (locked=$locked, matched=$($active.id -join ','))" }
+        if ($preset.cat -eq 'fg') {
+            if ($r.advanced -notlike '*EVEN_PACING=1*' -or $r.settings.frame_generation -ne '2x' -or
+                $r.settings.frame_generator -ne 'fsr' -or $r.settings.frame_rate -ne '30') {
+                throw "Frame generation preset mismatch for $($preset.id)"
+            }
+        } else {
+            $cap = if ($locked) { '30' } else { '60' }
+            if (($r.advanced -like '*EVEN_PACING=1*') -ne $locked -or $r.settings.frame_generation -ne 'off' -or
+                $r.settings.frame_rate -ne $cap -or $r.advanced -like '*VSYNC=1*' -or $r.advanced -like '*CARD_BUDGET_MB=*') {
+                throw "Pacing or presentation mismatch for $($preset.id)"
+            }
         }
         foreach ($other in $all) {
-            if ($other.canLock -and $other.id -ne $preset.id -and !(Get-PresetLock30 $other)) {
-                throw "Unlocked state leaked into $($other.id)"
+            if ($other.canLock -and $other.id -ne $preset.id -and (Get-PresetLock30 $other)) {
+                throw "Locked state leaked into $($other.id)"
             }
         }
         $cases++
     }
 }
-if ($all.id -notcontains 'bench' -or $all.id -notcontains 'timing_full' -or $all.id -notcontains 'timing') {
-    throw 'Missing benchmark preset'
+foreach ($required in 'bench', 'timing_full', 'timing', 'ps5_pro_1440', 'ps5_pro_1440_quality', 'ps5_pro_1080', 'ps5_pro_1440_fg', 'x_refined_1440_fsr_fg', 'x_refined_1440_detail') {
+    if ($all.id -notcontains $required) { throw "Missing preset $required" }
 }
 "$cases preset states passed"

@@ -247,6 +247,7 @@ options: {}
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::camera_turn_limit(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
+    crate::record_room::install(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]

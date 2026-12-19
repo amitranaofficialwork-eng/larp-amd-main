@@ -304,6 +304,8 @@ struct File {
     no_readers: AtomicBool,
     /// The file's name without its folders, for failures (a damaged game file).
     name: String,
+    /// Cached byte length at open time (`None` if metadata could not be read).
+    length: Option<u64>,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -315,12 +317,14 @@ impl File {
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>, name: String) -> Self {
         // (Which opening of a file this is: vodka v0.6.2's cache of decoded reads names a file by it.)
         static NEXT_OPEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let length = id.as_ref().map(store::FileId::size).or_else(|| file.metadata().ok().map(|m| m.len()));
         File {
             generation: NEXT_OPEN.fetch_add(1, Ordering::Relaxed),
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             name,
+            length,
             id,
         }
     }
@@ -1638,7 +1642,26 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         if request.source_size > request.destination_size {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
+        if matches!(into, None | Some(Destination::Refused)) {
+            return Err(fail(E_INVALIDARG, "copying"));
+        }
         let size = request.source_size as usize;
+        // A mip hold pins private, unguarded memory until landed(). A
+        // failed read may write a prefix, but landed(false) discards the
+        // entire buffer. Keep range validation and the exact-read retries.
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            check_file_range(request).map_err(|hr| fail(hr, "copying"))?;
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    if !out.is_empty() {
+                        read_into(request, out)?;
+                    }
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "copying"));
+        }
         // A file read into a title address is the kernel's write, and the
         // kernel does not fault into the GPU side's guard: a block guarded
         // again between `kernel_write_begins` and the read (the guard over all
@@ -1648,6 +1671,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
         let bounce = options & MEMORY_SOURCE == 0;
+        if bounce {
+            check_file_range(request).map_err(|hr| fail(hr, "copying"))?;
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if !bounce {
@@ -1951,6 +1977,21 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Reject past-EOF and overflowing ranges before writing mip memory or
+/// allocating scratch (a title request can be as large as u32::MAX).
+fn check_file_range(request: &Request) -> Result<(), HRESULT> {
+    if request.source_size == 0 || request.options & MEMORY_SOURCE != 0 {
+        return Ok(());
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let end = request.offset.checked_add(u64::from(request.source_size));
+    if end.is_none() || state.length.is_some_and(|len| end.is_some_and(|e| e > len)) {
+        return Err(END_OF_FILE);
+    }
+    Ok(())
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
 fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
@@ -1961,6 +2002,7 @@ fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(SourceBytes::Borrowed(bytes));
     }
+    check_file_range(request).map_err(|hr| fail(request, hr, "reading source"))?;
     let mut bytes = ScratchBuf::take_for_write(&SCRATCH_A, size);
     read_into(request, &mut bytes)?;
     Ok(SourceBytes::Scratch(bytes))
@@ -2810,5 +2852,52 @@ mod queue_tests {
         scheduler.lock().finish(&second, Ok(()));
         assert!(!scheduler.destination_in_flight(0x03ff_0000, 0x1_0000));
         assert_eq!(scheduler.in_flight.total.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn plain_file_reads_use_the_mip_hold_directly_and_clear_the_tail() {
+        use larp_gpu::mips;
+
+        let path = std::env::temp_dir().join(format!("larp-dstorage-mip-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let mut state = File::new(std::fs::File::open(&path).unwrap(), None, None, "mip.bin".into());
+        // Simulate a short read after a successful range check.
+        state.length = Some(8);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        for (offset, size, expected) in [
+            (2, 3, Ok(())),
+            (0, 8, Err(END_OF_FILE)),
+            (u64::MAX, 3, Err(END_OF_FILE)),
+            (u64::MAX, 0, Ok(())),
+        ] {
+            let at = mips::read_into(mips::HANDLE, 0, 8);
+            let into = mips::destination(at as usize, 8);
+            assert!(matches!(into, Destination::Buffer(_)));
+            // SAFETY: our hold covers all eight bytes, with no other writer.
+            unsafe { at.write_bytes(0xa5, 8) };
+            let request = Request {
+                destination: at.cast(),
+                destination_size: 8,
+                source: file.cast_const(),
+                offset,
+                ..test_req(size, 0)
+            };
+            ScratchBuf::take_for_write(&SCRATCH_A, 8).fill(0xcc);
+            let result = execute(&request, Some(&into));
+            assert_eq!(result.map(drop), expected);
+            assert_eq!(&*ScratchBuf::take_for_write(&SCRATCH_A, 8), &[0xcc; 8]);
+            // SAFETY: execution is complete and the hold remains live.
+            let out = unsafe { std::slice::from_raw_parts(at, 8) };
+            match size {
+                0 => assert_eq!(out, &[0; 8]),
+                3 if offset == 2 => assert_eq!(out, b"llo\0\0\0\0\0"),
+                3 => assert_eq!(out, &[0xa5; 8]),
+                8 => assert_eq!(out, b"hello\xa5\xa5\xa5"),
+                _ => unreachable!(),
+            }
+            mips::landed(into, expected.is_ok());
+        }
+        release::<File>(file.cast());
+        let _ = std::fs::remove_file(path);
     }
 }

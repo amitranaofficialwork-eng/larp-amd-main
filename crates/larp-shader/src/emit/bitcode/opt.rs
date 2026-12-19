@@ -5239,8 +5239,10 @@ impl Module {
                         consts: &self.consts,
                         fast_fp: self.fast_fp,
                     };
-                    match known.get_or_insert(&ctx, i) {
-                        Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
+                    if self.cse_local_extra(i) {
+                        if let Lookup::Hit(first) = read.get_or_insert(&ctx, i)
+                            && !kinds_apart(&index_kinds, i, first)
+                        {
                             if let V::Inst(f) = first {
                                 index_kinds[f as usize] |= index_kinds[i as usize];
                             }
@@ -5248,9 +5250,20 @@ impl Module {
                             changed = true;
                             continue;
                         }
-                        Lookup::Hit(_) => {}
-                        Lookup::Inserted(hash) => known_undo.push((hash, i)),
-                        Lookup::Unkeyable => {}
+                    } else {
+                        match known.get_or_insert(&ctx, i) {
+                            Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
+                                if let V::Inst(f) = first {
+                                    index_kinds[f as usize] |= index_kinds[i as usize];
+                                }
+                                repl[i as usize] = Some(first);
+                                changed = true;
+                                continue;
+                            }
+                            Lookup::Hit(_) => {}
+                            Lookup::Inserted(hash) => known_undo.push((hash, i)),
+                            Lookup::Unkeyable => {}
+                        }
                     }
                 } else if regions.is_some()
                     && class == Effect::Reads
@@ -12623,6 +12636,143 @@ mod pr3145_tests {
         }
     }
 
+    fn random_side_entered_loop_program(seed: u64) -> Module {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) % n
+        };
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
+        let input = k
+            .m
+            .function("dx.op.loadInput.i32", fty, Some(Attr::ReadNone), false);
+        let entry = k.b;
+        let (h, a, bb, s, m1, m2, join_s, t, latch, exit) = (
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+        );
+        let (z, one) = (k.m.i32(0), k.m.i32(1));
+        let mut acc_in = k.m.call(entry, input, vec![z, one]);
+        for idx in 0..32u32 {
+            let k_idx = k.m.i32(idx);
+            let x = k.m.call(entry, input, vec![k_idx, one]);
+            acc_in = k.m.bin(entry, Bin::Add, acc_in, x);
+        }
+        k.m.terminate(entry, Term::Br(h));
+
+        let iv = k.m.phi(h, i32t);
+        let acc = k.m.phi(h, i32t);
+        let m1_arg = k.m.i32(next(4) as u32);
+        let b1 = k.m.bin(h, Bin::And, acc, m1_arg);
+        let c1 = k.m.cmp(h, pred::EQ, b1, z);
+        k.m.terminate(h, Term::CondBr(c1, a, bb));
+
+        let va = k.m.bin(a, Bin::Xor, acc, iv);
+        k.m.terminate(a, Term::Br(s));
+
+        let m2_arg = k.m.i32(1 + next(3) as u32);
+        let b2 = k.m.bin(bb, Bin::And, iv, m2_arg);
+        let c2 = k.m.cmp(bb, pred::NE, b2, z);
+        let k_vb = k.m.i32(next(17) as u32);
+        let vb = k.m.bin(bb, Bin::Add, acc, k_vb);
+        if next(2) == 0 {
+            k.m.terminate(bb, Term::CondBr(c2, s, t));
+        } else {
+            k.m.terminate(bb, Term::CondBr(c2, t, s));
+        }
+
+        let ps = k.m.phi(s, i32t);
+        k.m.set_phi(ps, vec![(va, a), (vb, bb)]);
+        let ops = [Bin::Add, Bin::Sub, Bin::Xor, Bin::Or];
+        let mut sv = ps;
+        for _ in 0..(1 + next(3)) {
+            let op = ops[next(ops.len() as u64) as usize];
+            sv = k.m.bin(s, op, sv, iv);
+        }
+        let has_diamond = next(2) == 0;
+        let out_blk = if has_diamond {
+            let k8 = k.m.i32(8);
+            let k3 = k.m.i32(3);
+            let cs = k.m.cmp(s, pred::IULT, sv, k8);
+            k.m.terminate(s, Term::CondBr(cs, m1, m2));
+            let v_m1 = k.m.bin(m1, Bin::Add, sv, one);
+            k.m.terminate(m1, Term::Br(join_s));
+            let v_m2 = k.m.bin(m2, Bin::Xor, sv, k3);
+            k.m.terminate(m2, Term::Br(join_s));
+            let p_j = k.m.phi(join_s, i32t);
+            k.m.set_phi(p_j, vec![(v_m1, m1), (v_m2, m2)]);
+            let combined = k.m.bin(join_s, Bin::Add, p_j, sv);
+            k.m.terminate(join_s, Term::Br(t));
+            combined
+        } else {
+            k.m.terminate(s, Term::Br(t));
+            sv
+        };
+
+        let pt = k.m.phi(t, i32t);
+        k.m.set_phi(pt, vec![(out_blk, if has_diamond { join_s } else { s }), (vb, bb)]);
+        let next_iv = k.m.bin(t, Bin::Add, iv, one);
+        let limit = k.m.i32(2 + next(5) as u32);
+        let done = k.m.cmp(t, pred::IUGE, next_iv, limit);
+        k.m.terminate(t, Term::CondBr(done, exit, latch));
+        k.m.terminate(latch, Term::Br(h));
+        k.m.set_phi(iv, vec![(z, entry), (next_iv, latch)]);
+        k.m.set_phi(acc, vec![(acc_in, entry), (pt, latch)]);
+
+        k.m.call(exit, k.writes, vec![z, pt]);
+        k.m.call(exit, k.writes, vec![one, next_iv]);
+        k.m.terminate(exit, Term::Ret);
+        k.m
+    }
+
+    #[test]
+    fn loop_tail_duplication_preserves_random_program_semantics() {
+        let mut total_copied = 0usize;
+        for seed in 1..=128u64 {
+            let inputs: Vec<Vec<u32>> = (0..4u32)
+                .map(|n| {
+                    (0..7u32)
+                        .map(|i| {
+                            (seed as u32 ^ n)
+                                .wrapping_mul(0x9E37_79B9)
+                                .rotate_left(i * 5)
+                        })
+                        .collect()
+                })
+                .collect();
+
+            let mut m_std = random_program(seed);
+            let want_std: Vec<_> = inputs.iter().map(|i| run(&m_std, i)).collect();
+            total_copied += m_std.duplicate_loop_tails();
+            for (i, want) in inputs.iter().zip(&want_std) {
+                assert_eq!(&run(&m_std, i), want, "std seed {seed}");
+            }
+            m_std.write();
+
+            let mut m_tail = random_side_entered_loop_program(seed);
+            let want_tail: Vec<_> = inputs.iter().map(|i| run(&m_tail, i)).collect();
+            let copied = m_tail.duplicate_loop_tails();
+            total_copied += copied;
+            for (i, want) in inputs.iter().zip(&want_tail) {
+                assert_eq!(&run(&m_tail, i), want, "side-entered seed {seed}");
+            }
+            m_tail.write();
+        }
+        assert!(total_copied >= 64, "expected frequent tail copies, got {total_copied}");
+    }
+
     #[test]
     fn shared_sibling_heap_handles_hoist_to_lca() {
         let Diamond {
@@ -14825,5 +14975,116 @@ mod pr3145_tests {
             })
             .count();
         assert_eq!(fmin_count, 0, "exact finite-positive UiToFp legacy_mul guard should collapse completely");
+    }
+}
+
+impl Module {
+    /// `LARP_CSE_LOCAL`: kinds of pure values kept block-local rather than shared across
+    /// dominator blocks (`handles` = bit 0, `bools` = bit 1). Unset defaults to `bools` on
+    /// RDNA 2, avoiding `amdxc64.dll`'s miscompilation of cross-block `i1` masks across
+    /// divergent loops in `CS_IrradianceCache_ShadeVerify` (`5a51983c7d66607b`).
+    fn cse_local_extra(&self, i: u32) -> bool {
+        let mode = cse_local_mode();
+        if mode == 0 {
+            return false;
+        }
+        match &self.insts[i as usize].op {
+            Op::Call(f, _) if mode & 1 != 0 => {
+                let name = self.funcs[*f as usize].name.as_str();
+                name == "dx.op.createHandleFromBinding" || name == "dx.op.annotateHandle"
+            }
+            Op::Bin(Bin::And | Bin::Or | Bin::Xor, _, _) if mode & 2 != 0 => {
+                matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Int(1))
+            }
+            _ => false,
+        }
+    }
+}
+
+fn parsed_cse_local_env() -> &'static Option<(u8, Vec<u64>)> {
+    static ENV: std::sync::OnceLock<Option<(u8, Vec<u64>)>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        let raw = std::env::var("LARP_CSE_LOCAL").ok()?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Some(parse_cse_local_explicit(trimmed))
+    })
+}
+
+fn parse_cse_local_explicit(v: &str) -> (u8, Vec<u64>) {
+    let lower = v.trim().to_ascii_lowercase();
+    let (kind, hashes) = lower.split_once('@').unwrap_or((&lower, ""));
+    let mode = match kind.trim() {
+        "handles" => 1,
+        "bools" => 2,
+        "both" => 3,
+        _ => 0,
+    };
+    let only: Vec<u64> = hashes
+        .split(',')
+        .filter_map(|h| {
+            let h = h.trim().trim_start_matches("0x");
+            (h.len() == 16).then(|| u64::from_str_radix(h, 16).ok()).flatten()
+        })
+        .collect();
+    (mode, only)
+}
+
+fn cse_local_choice(value: Option<&str>, rdna2_default: bool) -> (u8, Vec<u64>) {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        None => (u8::from(rdna2_default) * 2, Vec::new()),
+        Some(v) => parse_cse_local_explicit(v),
+    }
+}
+
+/// Host-default `LARP_CSE_LOCAL` mode bits (`0` off, `1` handles, `2` bools, `3` both)
+/// before any `@<hash>` filter: keyed into `shader_cache` and `key::REVISIONS`.
+pub fn cse_local_default_mode() -> u8 {
+    let rdna2 = crate::emit::lower::host_is_amd() && crate::emit::lower::host_is_rdna2();
+    match parsed_cse_local_env() {
+        None => u8::from(rdna2) * 2,
+        Some((mode, _)) => *mode,
+    }
+}
+
+pub(crate) fn cse_local_mode() -> u8 {
+    let rdna2 = crate::emit::lower::host_is_amd() && crate::emit::lower::host_is_rdna2();
+    match parsed_cse_local_env() {
+        None => u8::from(rdna2) * 2,
+        Some((mode, only)) => {
+            if !only.is_empty() && !only.contains(&crate::emit::by_hash::current_hash()) {
+                0
+            } else {
+                *mode
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cse_local_tests {
+    use super::cse_local_choice;
+
+    #[test]
+    fn cse_local_defaults_to_bools_on_rdna2_and_keeps_explicit_overrides() {
+        assert_eq!(cse_local_choice(None, true), (2, vec![]));
+        assert_eq!(cse_local_choice(None, false), (0, vec![]));
+        assert_eq!(cse_local_choice(Some(""), true), (2, vec![]));
+        assert_eq!(cse_local_choice(Some("0"), true), (0, vec![]));
+        for off in ["off", "none", "false", "no"] {
+            assert_eq!(cse_local_choice(Some(off), true), (0, vec![]));
+        }
+        assert_eq!(cse_local_choice(Some("handles"), true), (1, vec![]));
+        assert_eq!(cse_local_choice(Some("bools"), false), (2, vec![]));
+        assert_eq!(cse_local_choice(Some("both"), true), (3, vec![]));
+        assert_eq!(cse_local_choice(Some("typo"), true), (0, vec![]));
+        let h = 0xa53a_7977_fe76_2268u64;
+        assert_eq!(cse_local_choice(Some("bools@a53a7977fe762268"), true), (2, vec![h]));
+        assert_eq!(
+            cse_local_choice(Some("bools@0xa53a7977fe762268, garbage"), true),
+            (2, vec![h])
+        );
     }
 }

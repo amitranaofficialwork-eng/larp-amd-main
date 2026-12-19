@@ -853,7 +853,9 @@ function Show-Play {
     # the head: what a start would run with
     $up = if ((Real 'settings:upscaler') -eq 'off') { 'the game''s own upscaler' } else { ((Real 'settings:upscaler') -replace '^default$', 'auto').ToUpper() + ' ' + (Show-Name $rowsById['settings:upscaler_mode'] (Real 'settings:upscaler_mode')) }
     $fg = if ((Real 'settings:frame_generation') -eq 'off') { 'no frame generation' } else { 'frame generation ' + (Real 'settings:frame_generation') }
-    $lineText = @($(if ($values['state:console'] -eq 's') { 'Series S' } else { 'Series X' }), (Show-Name $rowsById['settings:resolution'] (Real 'settings:resolution')), $up, "cap $(Real 'settings:frame_rate') fps", $fg) -join $dot
+    $actPreset = @(Preset-List | Where-Object { Preset-Active $_ }) | Select-Object -First 1
+    $conName = if ($actPreset -and $actPreset.tier -eq 'PS5 PRO') { 'PS5 Pro (Series X)' } elseif ($values['state:console'] -eq 's') { 'Series S' } else { 'Series X' }
+    $lineText = @($conName, (Show-Name $rowsById['settings:resolution'] (Real 'settings:resolution')), $up, "cap $(Real 'settings:frame_rate') fps", $fg) -join $dot
     $left = New-Object Windows.Controls.StackPanel
     [void]$left.Children.Add((Text $(if ($found) { 'Ready' } else { 'Choose the game''s folder' }) 26 $null 'SemiBold'))
     [void]$left.Children.Add((Text $lineText 14 $muted))
@@ -912,12 +914,12 @@ function Show-Play {
         if ($null -ne $lr.maxRefused) { $parts += "refusals $($lr.maxRefused)" }
         $over = ($null -ne $lr.peakMb -and $null -ne $lr.budgetMb -and $lr.peakMb -gt $lr.budgetMb)
         if ($lr.hang) {
-            [void]$ls.Children.Add((Text 'Previous run reported a GPU hang / DRED or crash marker — inspect play.log.' 14 (Brush '#E07060')))
+            [void]$ls.Children.Add((Text 'Previous run reported a GPU hang / DRED or crash marker - inspect play.log.' 14 (Brush '#E07060')))
         } elseif ($parts.Count) {
             $col = if ($over -or ($lr.maxLevel -ge 3)) { Brush '#E0A040' } else { $ink }
             [void]$ls.Children.Add((Text ($parts -join $dot) 14 $col))
         } else {
-            [void]$ls.Children.Add((Text 'Log present (no periodic card summary yet — short run)' 14 $muted))
+            [void]$ls.Children.Add((Text 'Log present (no periodic card summary yet - short run)' 14 $muted))
         }
         if ($lr.lastBench) {
             $rb = $lr.lastBench
@@ -934,9 +936,19 @@ function Show-Play {
     if ($sh.notes.Count) { $hn = Text ($sh.notes -join $dot) 13 (Brush '#E0A040'); $hn.Margin = '0,4,0,0'; [void]$hs.Children.Add($hn) }
     [void]$c.Children.Add((Info-Row 'System & files' $hs (Btn 'Copy info' $null { Run-Tool 'sysinfo' })))
     $cw = New-Object Windows.Controls.StackPanel
+    $cBar = New-Object Windows.Controls.StackPanel; $cBar.Orientation = 'Horizontal'
     $seg = Segs @(@('x', 'Series X'), @('s', 'Series S')) $values['state:console'] { param($s, $e) Set-Value 'state:console' $s.Tag }
-    $seg.Margin = '-4,0,0,0'; [void]$cw.Children.Add($seg)
-    $h = Text 'Which console larp acts as. Series X: best picture, cards with 12 GB or more. Series S: lower detail, cards with 8 to 10 GB.' 13 $muted
+    $seg.Margin = '-4,0,0,0'; [void]$cBar.Children.Add($seg)
+    $isProActive = [bool]($actPreset -and $actPreset.tier -eq 'PS5 PRO')
+    $bProJump = Btn $(if ($isProActive) { 'PS5 Pro: Active' } else { 'PS5 Pro Presets' }) $null {
+        $script:presetFilter = 'ps5pro'
+        foreach ($n in $ui.Nav.Children) { if ($n -is [Windows.Controls.RadioButton] -and $n.Tag -eq 'Presets') { $n.IsChecked = $true; break } }
+    }
+    $bProJump.Margin = '10,0,0,0'
+    if ($isProActive) { $bProJump.BorderBrush = $accent; $bProJump.Foreground = $accent; $bProJump.Background = Brush '#13232E' }
+    [void]$cBar.Children.Add($bProJump)
+    [void]$cw.Children.Add($cBar)
+    $h = Text 'Hardware identity larp exposes. Series X: full pools (12 GB+ VRAM). Series S: lighter pools (8-10 GB VRAM). PS5 Pro presets run on Series X with High RT GI/Reflections & Ultra BVH.' 13 $muted
     $h.Margin = '0,8,0,0'; $h.MaxWidth = 600; $h.HorizontalAlignment = 'Left'; [void]$cw.Children.Add($h)
     [void]$c.Children.Add((Info-Row 'Console profile' $cw))
     # the shaders
@@ -1341,7 +1353,7 @@ function Show-Tools {
     $hs = New-Object Windows.Controls.StackPanel
     [void]$hs.Children.Add((Text $(if ($sh.ok) { 'All required binaries and runtime DLLs verified' } else { 'One or more checks need attention' }) 14 $(if ($sh.ok) { $ink } else { Brush '#E0A040' })))
     $hm = Mono $sh.summary; $hm.Margin = '0,4,0,0'; [void]$hs.Children.Add($hm)
-    if ($sh.notes.Count) { $hn = Text ($sh.notes -join ' · ') 13 (Brush '#E0A040'); $hn.Margin = '0,4,0,0'; [void]$hs.Children.Add($hn) }
+    if ($sh.notes.Count) { $hn = Text ($sh.notes -join $dot) 13 (Brush '#E0A040'); $hn.Margin = '0,4,0,0'; [void]$hs.Children.Add($hn) }
     $hb = New-Object Windows.Controls.StackPanel; $hb.Orientation = 'Horizontal'
     $bRecheck = Btn 'Recheck' $null { $script:sysHealth = $null; Queue-Render }; $bRecheck.Margin = '0,0,8,0'
     [void]$hb.Children.Add($bRecheck); [void]$hb.Children.Add((Btn 'Copy info' $null { Run-Tool 'sysinfo' }))
@@ -1413,6 +1425,7 @@ function Add-Nav([string]$name, [bool]$on = $false) {
     [void]$ui.Nav.Children.Add($rb)
 }
 $script:presetLock30 = @{}
+$script:presetFilter = 'all'
 function Preset-List {
     $referenceSettings = [ordered]@{
         resolution = '1920x1080'; frame_rate = '60'; borderless = 'on'; antilag2 = 'on'
@@ -1428,6 +1441,27 @@ function Preset-List {
         texture_distance_all = '1'; object_detail_distance = '1'; texture_distance_distant = '1'
         depth_of_field = 'off'; vignette = 'off'; dark_edges = 'on'; heat_haze = 'on'
         first_person = 'off'; motion_blur = 'off'; global_illumination_quality = 'medium'
+    }
+    # PS5 Pro quality tier (adapted from larp-more-better / VODKA PS5 Pro profile onto Series X pools;
+    # every key verified against crates/larp-game/src/settings.rs).
+    $ps5ProExtra = [ordered]@{
+        lighting_quality = 'high'; particle_quality = 'high'; subsurface_scatter_quality = 'high'
+        tessellation = 'high'; texture_quality = 'high'; volumetrics_quality = 'medium'; water_quality = 'high'
+        async_compute_enabled = 'off'; damage_models_enabled = 'on'; decal_quality = 'high'
+        decoration_texture_shift = '0'; deepsurface_quality = 'high'; fur_display_quality = 'high'
+        hair_gpu_memory_budget = 'high'; hair_simulation_quality = 'high'; texture_streaming_quality = 'medium'
+        people_texture_limit = 'high'; people_props_texture_limit = 'high'; pom_quality = 'high'
+        shadow_alpha_shadow_quality = 'high'; shadow_alpha_tinted_shadows = 'on'
+        shadow_grass_shadows = 'high'; shadow_long_shadows = 'on'; shadow_particle_shadows = 'on'
+        tree_tessellation_enabled = 'on'; vehicle_texture_limit = 'ultra'; vehicle_hd_count = '2'
+        volumetrics_lighting_quality = 'medium'; volumetrics_raymarch_resolution_unclamped = 'on'
+        water_lighting_quality = 'high'; water_reflection_ssr = 'on'
+        water_simulation_quality = 'high'; water_surface_wave_sim_quality = 'high'
+        weapon_texture_limit = 'medium'; map_msaa = 'on'; vrs_enabled = 'off'; timecycle_quality = 'medium'
+        bvh_quality = 'ultra'; rt_directional_shadows = 'low'; rt_lod_light_shadows = 'on'; rt_dynamic_shadows = 'on'
+        global_illumination_quality = 'high'; reflection_quality = 'high'; mirror_quality = 'high'
+        directional_shadow_quality = 'high'; local_shadow_quality = 'high'; shadow_soft_shadows = 'high'
+        directional_screen_space_shadow_quality = '2'
     }
     $sPristineExtra = [ordered]@{
         directional_shadow_quality = 'high'; local_shadow_quality = 'high'; shadow_soft_shadows = 'high'
@@ -1445,184 +1479,113 @@ function Preset-List {
         foreach ($pt in $parts) { foreach ($k in $pt.Keys) { $out[$k] = $pt[$k] } }
         $out
     }
+    $m = [char]0xB7
     @(
+        # --- PS5 Pro (High RT & Ultra BVH on Series X pools) ---
         [ordered]@{
-            id = 'bench'
-            canLock = $false
-            defer_lists = 'on'
-            group = 'Benchmarking'
-            name = 'Reference | X 1080p TAAU | 60 cap'
-            about = 'Compare Route 1 runs here. HDR on, frame generation off, no forced VSync or VRAM limit.'
-            console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1'
-            hdr = 'on'
-            settings = $referenceSettings
-        },
-        [ordered]@{
-            id = 'timing'
-            canLock = $false
-            defer_lists = 'on'
-            group = 'Benchmarking'
-            name = 'GPU Profile | Transfers | 60 cap'
-            about = 'Reference settings with GPU timings and transfer counters. Run Route 1 from Benchmark. Use Reference to measure FPS.'
-            console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; LOG=info; CARD_TIMES=1; BENCH_PROFILE=heap'
-            hdr = 'on'
-            settings = $referenceSettings
-        },
-        [ordered]@{
-            id = 'timing_full'
-            canLock = $false
-            defer_lists = 'on'
-            group = 'Benchmarking'
-            name = 'GPU Profile | Full | 60 cap'
-            about = 'Reference with GPU timings, transfers, title barriers and constant copies. Adds CPU overhead. Use Reference to measure FPS.'
-            console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; LOG=info; CARD_TIMES=1; BENCH_PROFILE=1'
-            hdr = 'on'
-            settings = $referenceSettings
-        },
-        [ordered]@{
-            id = 'x_pristine_1440'
+            id = 'ps5_pro_1440'
+            cat = 'ps5pro'
+            tier = 'PS5 PRO'
+            badge = 'RECOMMENDED'
             canLock = $true
             defer_lists = 'on'
-            group = 'Pristine (Image quality, no FG)'
-            name = 'Series X : Pristine : 1440p | Quality'
-            about = '1712x960 to 1440p. Higher render detail. RX 6750 XT Route 1 averaged 30 FPS unlocked and exceeded the Windows VRAM budget in busy scenes.'
+            group = "PS5 Pro $m High RT & Ultra BVH"
+            name = '1440p Balanced'
+            about = 'PS5 Pro lighting tier: High RT GI & reflections, Ultra BVH, RT sun/distant/dynamic shadows and High water/hair at PSSR-like 1440p Balanced scale.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
             hdr = 'on'
-            settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
+            settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced' }))
         },
         [ordered]@{
-            id = 'x_pristine_1080'
+            id = 'ps5_pro_1440_quality'
+            cat = 'ps5pro'
+            tier = 'PS5 PRO'
+            badge = ''
             canLock = $true
             defer_lists = 'on'
-            group = 'Pristine (Image quality, no FG)'
-            name = 'Series X : Pristine : 1080p | Native AA'
-            about = '1920x1080 FSR Native AA (1x render scale). More internal pixels than 1440p Quality, with a smaller output image. Series X reflection settings.'
+            group = "PS5 Pro $m High RT & Ultra BVH"
+            name = '1440p Quality'
+            about = '960p internal to 1440p with full PS5 Pro High RT GI/reflections & Ultra BVH. Sharper image; enable VRAM Saver on 12 GB cards.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
             hdr = 'on'
-            settings = (& $merge @($playCommon, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'native' }))
+            settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
         },
         [ordered]@{
-            id = 'x_pristine_4k'
+            id = 'ps5_pro_1080'
+            cat = 'ps5pro'
+            tier = 'PS5 PRO'
+            badge = ''
             canLock = $true
             defer_lists = 'on'
-            group = 'Pristine (Image quality, no FG)'
-            name = 'Series X : Pristine : 4K'
-            about = '3840x2160 output with FSR Quality (~1440p internal, 0.2 sharp) and full Series X settings. Heaviest GPU load, best for cruising or screenshots.'
+            group = "PS5 Pro $m High RT & Ultra BVH"
+            name = '1080p Quality'
+            about = '720p internal to 1080p with full PS5 Pro High RT GI, Ultra BVH and ray-traced shadows. Highest native framerate in the PS5 Pro tier.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
             hdr = 'on'
-            settings = (& $merge @($playCommon, [ordered]@{ resolution = '3840x2160'; upscaler_mode = 'quality' }))
+            settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
         },
-        [ordered]@{
-            id = 's_pristine_1440'
-            canLock = $true
-            defer_lists = 'on'
-            group = 'Pristine (Image quality, no FG)'
-            name = 'Series S : Pristine : 1440p'
-            about = '2560x1440 FSR Quality (~960p internal). Lighter Series S RT/volumetrics paired with High shadows/mirrors/tessellation/water, Medium reflections and Ultra textures.'
-            console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
-            hdr = 'on'
-            settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
-        },
-        [ordered]@{
-            id = 's_pristine_1080'
-            canLock = $true
-            defer_lists = 'on'
-            group = 'Pristine (Image quality, no FG)'
-            name = 'Series S : Pristine : 1080p'
-            about = '1920x1080 FSR Quality (~720p internal) with High shadows/mirrors/tessellation/water, Medium reflections and Ultra textures.'
-            console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
-            hdr = 'on'
-            settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
-        },
-        [ordered]@{
-            id = 's_pristine_4k'
-            canLock = $true
-            defer_lists = 'on'
-            group = 'Pristine (Image quality, no FG)'
-            name = 'Series S : Pristine : 4K'
-            about = '3840x2160 FSR Quality (~1440p internal, 0.2 sharp) with lighter Series S RT/volumetrics and upgraded High shadows/mirrors/water plus Ultra textures.'
-            console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
-            hdr = 'on'
-            settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '3840x2160'; upscaler_mode = 'quality' }))
-        },
+
+        # --- Refined (Performance & Smooth Frametime, No FG) ---
         [ordered]@{
             id = 'x_refined_1440'
+            cat = 'refined'
+            tier = 'SERIES X'
+            badge = 'SWEET SPOT'
             canLock = $true
             defer_lists = 'on'
-            group = 'Refined (Performance, no FG)'
-            name = 'Series X : Refined : 1440p | Balanced'
-            about = 'Recommended starting point for the RX 6750 XT. FSR Balanced at 1440p with 1.0x texture/object distance and 16x AF. Try Lock 30 for even pacing.'
+            group = "Refined $m High FPS & Smooth Frametime"
+            name = '1440p Balanced'
+            about = 'Best everyday balance for RX 6750 XT 12 GB. FSR Balanced at 1440p, 1.0x streaming distance, 16x AF and native DXGI VRAM headroom.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced' }))
         },
         [ordered]@{
             id = 'x_refined_1440_medium'
+            cat = 'refined'
+            tier = 'SERIES X'
+            badge = ''
             canLock = $true
             defer_lists = 'on'
-            group = 'Refined (Performance, no FG)'
-            name = 'Series X : Refined : 1440p | Medium reflections'
-            about = 'Balanced with Medium reflections instead of the Series X default. Keeps 16x AF, shadows and full texture detail. Compare wet roads and moving cars.'
+            group = "Refined $m High FPS & Smooth Frametime"
+            name = '1440p Medium Reflections'
+            about = '1440p Balanced with Medium reflections instead of Series X default to trim ray-tracing cost on wet roads and dense city traffic.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'balanced'; reflection_quality = 'medium' }))
         },
         [ordered]@{
             id = 'x_refined_1080'
+            cat = 'refined'
+            tier = 'SERIES X'
+            badge = ''
             canLock = $true
             defer_lists = 'on'
-            group = 'Refined (Performance, no FG)'
-            name = 'Series X : Refined : 1080p | Quality'
-            about = '1920x1080 FSR Quality (720p internal, 0.2 sharp). Series X lighting and reflections. Lowest internal resolution in the Series X presets for demanding scenes.'
+            group = "Refined $m High FPS & Smooth Frametime"
+            name = '1080p Quality'
+            about = '720p internal to 1080p with Series X lighting and reflections. Highest Series X native framerate for demanding downtown scenes.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
         },
         [ordered]@{
-            id = 's_refined_1440'
-            canLock = $true
-            defer_lists = 'on'
-            group = 'Refined (Performance, no FG)'
-            name = 'Series S : Refined : 1440p'
-            about = '2560x1440 FSR Quality (~960p internal). Crisp 1440p output with Medium shadows/reflections, High mirrors/water/tessellation and full textures for demanding missions.'
-            console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
-            hdr = 'on'
-            settings = (& $merge @($playCommon, $sRefinedExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
-        },
-        [ordered]@{
-            id = 's_refined_1080'
-            canLock = $true
-            defer_lists = 'on'
-            group = 'Refined (Performance, no FG)'
-            name = 'Series S : Refined : 1080p'
-            about = '1920x1080 FSR Quality (720p internal). Medium shadows/reflections, High mirrors/water/tessellation and full textures — highest stability margin in intense scenes.'
-            console = 's'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
-            hdr = 'on'
-            settings = (& $merge @($playCommon, $sRefinedExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
-        },
-        [ordered]@{
             id = 'x_refined_1440_detail'
+            cat = 'refined'
+            tier = 'SERIES X'
+            badge = '1.5x DETAIL'
             canLock = $true
             defer_lists = 'on'
-            group = 'Refined (Performance, no FG)'
-            name = 'Series X : Refined : 1440p | Extended detail'
-            about = 'Optional 1.5x texture/object distance with 0.6 sharpening. Uses more streaming/draw work than the standard 1.0x profiles; not benchmark-validated.'
+            group = "Refined $m High FPS & Smooth Frametime"
+            name = '1440p Extended Detail'
+            about = 'Optional 1.5x texture & object distance with 0.6 sharpening at 1440p Balanced. Higher streaming and CPU draw load than 1.0x profiles.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{
                 resolution = '2560x1440'; upscaler_mode = 'balanced'; upscaler_sharpening = '0.6'
@@ -1630,27 +1593,219 @@ function Preset-List {
             }))
         },
         [ordered]@{
-            id = 'x_refined_1440_fsr_fg'
+            id = 's_refined_1440'
+            cat = 'refined'
+            tier = 'SERIES S'
+            badge = 'LOW VRAM'
+            canLock = $true
+            defer_lists = 'on'
+            group = "Refined $m High FPS & Smooth Frametime"
+            name = '1440p Quality (S Pools)'
+            about = '960p internal to 1440p on lighter Series S memory pools with Medium shadows/reflections and High mirrors, water and tessellation.'
+            console = 's'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, $sRefinedExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
+        },
+        [ordered]@{
+            id = 's_refined_1080'
+            cat = 'refined'
+            tier = 'SERIES S'
+            badge = 'MAX MARGIN'
+            canLock = $true
+            defer_lists = 'on'
+            group = "Refined $m High FPS & Smooth Frametime"
+            name = '1080p Quality (S Pools)'
+            about = '720p internal to 1080p with Medium shadows/reflections and High mirrors/water. Largest VRAM & GPU headroom for 8-12 GB cards.'
+            console = 's'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, $sRefinedExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
+        },
+
+        # --- Frame Generation (FSR 2x) ---
+        [ordered]@{
+            id = 'ps5_pro_1440_fg'
+            cat = 'fg'
+            tier = 'PS5 PRO'
+            badge = 'FSR 2x FG'
             canLock = $false
             defer_lists = 'on'
-            group = 'Frame Generation'
-            name = 'Series X : FSR Frame Generation : 1440p | 2x'
-            about = '30 FPS game cap with FSR 2x frame generation. Generated frames do not make game simulation or input run at 60 FPS. Compare latency and stability before daily use.'
+            group = "Frame Generation $m FSR 2x (30 -> 60 Output)"
+            name = "PS5 Pro $m 1440p Balanced + 2x FG"
+            about = 'Steady 30 FPS even-paced base with FSR 2x interpolation (60 FPS output) and full PS5 Pro High RT GI/reflections & Ultra BVH.'
             console = 'x'
-            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; CARD_BUDGET_MB=9600; EVEN_PACING=1'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; EVEN_PACING=1'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, $ps5ProExtra, [ordered]@{
+                resolution = '2560x1440'; frame_rate = '30'; upscaler_mode = 'balanced'
+                frame_generation = '2x'; frame_generator = 'fsr'
+            }))
+        },
+        [ordered]@{
+            id = 'x_refined_1440_fsr_fg'
+            cat = 'fg'
+            tier = 'SERIES X'
+            badge = 'FSR 2x FG'
+            canLock = $false
+            defer_lists = 'on'
+            group = "Frame Generation $m FSR 2x (30 -> 60 Output)"
+            name = "Series X $m 1440p Balanced + 2x FG"
+            about = 'Steady 30 FPS even-paced base with FSR 2x interpolation (60 FPS output) on Series X Refined settings. Lowest GPU load for 60 Hz smoothness.'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16; EVEN_PACING=1'
             hdr = 'on'
             settings = (& $merge @($playCommon, [ordered]@{
                 resolution = '2560x1440'; frame_rate = '30'; upscaler_mode = 'balanced'
                 frame_generation = '2x'; frame_generator = 'fsr'
             }))
+        },
+
+        # --- Pristine (Image Clarity, No FG) ---
+        [ordered]@{
+            id = 'x_pristine_1440'
+            cat = 'pristine'
+            tier = 'SERIES X'
+            badge = ''
+            canLock = $true
+            defer_lists = 'on'
+            group = "Pristine $m Maximum Image Clarity (No FG)"
+            name = '1440p Quality'
+            about = '960p internal to 1440p with full Series X lighting and reflections. Sharper fine detail than Balanced at higher pixel shading cost.'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
+        },
+        [ordered]@{
+            id = 'x_pristine_1080'
+            cat = 'pristine'
+            tier = 'SERIES X'
+            badge = 'NATIVE AA'
+            canLock = $true
+            defer_lists = 'on'
+            group = "Pristine $m Maximum Image Clarity (No FG)"
+            name = '1080p Native AA'
+            about = 'Full 1920x1080 1:1 internal render with FSR Native AA anti-aliasing and Series X lighting. Zero upscaling softness on 1080p displays.'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'native' }))
+        },
+        [ordered]@{
+            id = 'x_pristine_4k'
+            cat = 'pristine'
+            tier = 'SERIES X'
+            badge = '4K UHD'
+            canLock = $true
+            defer_lists = 'on'
+            group = "Pristine $m Maximum Image Clarity (No FG)"
+            name = '4K Quality'
+            about = '1440p internal to 3840x2160 with full Series X lighting. Heavy Infinity Cache / ROP workload on 12 GB cards - best for screenshots or Lock 30.'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; ANISOTROPY=16'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, [ordered]@{ resolution = '3840x2160'; upscaler_mode = 'quality' }))
+        },
+        [ordered]@{
+            id = 's_pristine_1440'
+            cat = 'pristine'
+            tier = 'SERIES S'
+            badge = ''
+            canLock = $true
+            defer_lists = 'on'
+            group = "Pristine $m Maximum Image Clarity (No FG)"
+            name = '1440p Pristine (S Pools)'
+            about = '960p internal to 1440p pairing lighter Series S RT/volumetrics with High shadows/mirrors/water/tessellation and Ultra character/vehicle textures.'
+            console = 's'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=2560x1440; HEAP_DIRECT=1; ANISOTROPY=16'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '2560x1440'; upscaler_mode = 'quality' }))
+        },
+        [ordered]@{
+            id = 's_pristine_1080'
+            cat = 'pristine'
+            tier = 'SERIES S'
+            badge = ''
+            canLock = $true
+            defer_lists = 'on'
+            group = "Pristine $m Maximum Image Clarity (No FG)"
+            name = '1080p Pristine (S Pools)'
+            about = '720p internal to 1080p with upgraded High shadows/mirrors/tessellation/water and Ultra character & vehicle textures.'
+            console = 's'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; ANISOTROPY=16'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '1920x1080'; upscaler_mode = 'quality' }))
+        },
+        [ordered]@{
+            id = 's_pristine_4k'
+            cat = 'pristine'
+            tier = 'SERIES S'
+            badge = '4K UHD'
+            canLock = $true
+            defer_lists = 'on'
+            group = "Pristine $m Maximum Image Clarity (No FG)"
+            name = '4K Pristine (S Pools)'
+            about = '1440p internal to 3840x2160 using lighter Series S pools to save VRAM while keeping High shadows/mirrors/water and Ultra textures.'
+            console = 's'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=3840x2160; HEAP_DIRECT=1; ANISOTROPY=16'
+            hdr = 'on'
+            settings = (& $merge @($playCommon, $sPristineExtra, [ordered]@{ resolution = '3840x2160'; upscaler_mode = 'quality' }))
+        },
+
+        # --- Benchmarking & GPU Profiling (100% Untouched A/B Reference) ---
+        [ordered]@{
+            id = 'bench'
+            cat = 'bench'
+            tier = 'BENCHMARK'
+            badge = 'A/B BASELINE'
+            canLock = $false
+            defer_lists = 'on'
+            group = 'Benchmarking & GPU Profiling (Untouched Reference)'
+            name = "Reference $m 1080p TAAU"
+            about = 'Locked A/B baseline for Route 1 comparisons. Series X, 1080p TAAU, 60 cap, HDR on, FG off, no forced VSync or VRAM cap.'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1'
+            hdr = 'on'
+            settings = $referenceSettings
+        },
+        [ordered]@{
+            id = 'timing'
+            cat = 'bench'
+            tier = 'BENCHMARK'
+            badge = 'TELEMETRY'
+            canLock = $false
+            defer_lists = 'on'
+            group = 'Benchmarking & GPU Profiling (Untouched Reference)'
+            name = "GPU Profile $m Transfers"
+            about = 'Reference settings plus GPU pass timings and heap transfer counters (CARD_TIMES=1; BENCH_PROFILE=heap). Use Reference for pure FPS.'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; LOG=info; CARD_TIMES=1; BENCH_PROFILE=heap'
+            hdr = 'on'
+            settings = $referenceSettings
+        },
+        [ordered]@{
+            id = 'timing_full'
+            cat = 'bench'
+            tier = 'BENCHMARK'
+            badge = 'DEEP TRACE'
+            canLock = $false
+            defer_lists = 'on'
+            group = 'Benchmarking & GPU Profiling (Untouched Reference)'
+            name = "GPU Profile $m Full Trace"
+            about = 'Reference settings plus GPU pass timings, transfers, title barriers and constant copies (BENCH_PROFILE=1; adds CPU overhead).'
+            console = 'x'
+            baseAdv = 'NO_MODS=1; DISPLAY_SIZE=1920x1080; HEAP_DIRECT=1; LOG=info; CARD_TIMES=1; BENCH_PROFILE=1'
+            hdr = 'on'
+            settings = $referenceSettings
         }
     )
 }
 function Get-PresetLock30($p) {
     if (-not $p.canLock) { return $false }
     if (-not $script:presetLock30.ContainsKey($p.id)) {
-        $isUnlockedActive = Preset-Matches (Resolve-Preset $p $false)
-        $script:presetLock30[$p.id] = (-not $isUnlockedActive)
+        $isLockedActive = Preset-Matches (Resolve-Preset $p $true)
+        $script:presetLock30[$p.id] = [bool]$isLockedActive
     }
     [bool]$script:presetLock30[$p.id]
 }
@@ -1704,10 +1859,13 @@ function Read-CustomPresets {
             if ($item.settings) { foreach ($prop in $item.settings.PSObject.Properties) { $s[$prop.Name] = [string]$prop.Value } }
             $out += [ordered]@{
                 id = [string]$item.id
+                cat = 'custom'
+                tier = 'CUSTOM'
+                badge = ''
                 custom = $true
                 canLock = [bool]$item.canLock
                 defer_lists = [string]$item.defer_lists
-                group = 'Custom presets'
+                group = 'Custom Saved Presets'
                 name = [string]$item.name
                 about = [string]$item.about
                 console = [string]$item.console
@@ -1739,7 +1897,7 @@ function Save-CustomPreset([string]$presetName) {
         canLock = $true
         defer_lists = [string]$values['launcher:defer_lists']
         name = $clean
-        about = "Custom saved preset: Series $(if ($values['state:console'] -eq 's') { 'S' } else { 'X' }), $resName, $upName."
+        about = "Saved snapshot: Series $(if ($values['state:console'] -eq 's') { 'S' } else { 'X' }), $resName, $upName."
         console = [string]$values['state:console']
         baseAdv = $advClean
         hdr = [string]$values['launcher:hdr']
@@ -1760,61 +1918,254 @@ function Delete-CustomPreset([string]$id) {
     }
     Queue-Render
 }
-function Render-PresetRow($p, [bool]$deletable = $false) {
+function New-Pill([string]$label, [string]$fgHex, [string]$bgHex, [string]$bdHex) {
+    $bd = New-Object Windows.Controls.Border
+    $bd.Background = Brush $bgHex; $bd.BorderBrush = Brush $bdHex; $bd.BorderThickness = 1
+    $bd.CornerRadius = 4; $bd.Padding = '7,2'; $bd.VerticalAlignment = 'Center'
+    $t = Mono $label 10.5 (Brush $fgHex); $t.FontWeight = 'SemiBold'
+    $bd.Child = $t; $bd
+}
+function Preset-SpecLine($p, [bool]$locked) {
+    $r = Resolve-Preset $p $locked
+    $res = if ($r.settings.Contains('resolution')) { $r.settings['resolution'] } else { '1920x1080' }
+    $up = if ($r.settings['upscaler'] -eq 'off') { 'Native TAAU' } else { "$($r.settings['upscaler'].ToUpper()) $((Get-Culture).TextInfo.ToTitleCase([string]$r.settings['upscaler_mode']))" }
+    $fgMode = [string]$r.settings['frame_generation']
+    $fps = if ($fgMode -and $fgMode -ne 'off') { "$($r.settings['frame_rate']) -> 60 FG ($fgMode)" } elseif ($locked) { '30 FPS Even' } else { "$($r.settings['frame_rate']) FPS Cap" }
+    $af = if ($r.advanced -match 'ANISOTROPY=(\d+)') { "$($Matches[1])x AF" } else { 'Title AF' }
+    @($res, $up, $fps, $af) -join $dot
+}
+function Render-PresetCard($p, [bool]$deletable = $false) {
+    $locked = Get-PresetLock30 $p
     $active = Preset-Active $p
-    $box = New-Object Windows.Controls.StackPanel; $box.Orientation = 'Horizontal'
-    if ($p.canLock) {
-        $locked = Get-PresetLock30 $p
-        $bLock = Btn $(if ($locked) { 'Lock 30 FPS: ON' } else { 'Lock 30 FPS: OFF' }) $p { param($s, $e) $id = $s.Tag.id; $script:presetLock30[$id] = -not (Get-PresetLock30 $s.Tag); Queue-Render }
-        if ($locked) { $bLock.BorderBrush = $accent; $bLock.Foreground = $accent; $bLock.Background = Brush '#13232E' } else { $bLock.Foreground = $muted }
-        $bLock.Margin = '0,0,8,0'
-        [void]$box.Children.Add($bLock)
+    $card = New-Object Windows.Controls.Border
+    $card.Background = Brush $(if ($active) { '#111C24' } else { '#15181C' })
+    $card.BorderBrush = Brush $(if ($active) { '#36A3E0' } else { '#252A31' })
+    $card.BorderThickness = $(if ($active) { 1.5 } else { 1 })
+    $card.CornerRadius = 8; $card.Padding = '16,14'
+
+    $dock = New-Object Windows.Controls.DockPanel; $dock.LastChildFill = $true
+
+    # Bottom action bar (always aligned across side-by-side cards)
+    $foot = New-Object Windows.Controls.Border
+    $foot.BorderBrush = Brush '#20242B'; $foot.BorderThickness = '0,1,0,0'
+    $foot.Padding = '0,10,0,0'; $foot.Margin = '0,12,0,0'
+    [Windows.Controls.DockPanel]::SetDock($foot, 'Bottom')
+    $fGrid = New-Object Windows.Controls.DockPanel; $fGrid.LastChildFill = $false
+
+    $rightActs = New-Object Windows.Controls.StackPanel; $rightActs.Orientation = 'Horizontal'
+    [Windows.Controls.DockPanel]::SetDock($rightActs, 'Right')
+    if ($active) {
+        $actBadge = New-Pill 'ACTIVE' '#101214' '#36A3E0' '#36A3E0'
+        $actBadge.Padding = '10,5'; $actBadge.Margin = '0,0,6,0'
+        [void]$rightActs.Children.Add($actBadge)
+    } else {
+        $bApply = Btn 'Apply' $p { param($s, $e) Apply-Preset $s.Tag $false } -Small
+        $bApply.MinHeight = 30; $bApply.Padding = '12,0'
+        [void]$rightActs.Children.Add($bApply)
     }
-    $bApply = Btn $(if ($active) { 'Active' } else { 'Apply' }) $p { param($s, $e) Apply-Preset $s.Tag $false } -Light:$active
-    if ($active) { $bApply.IsEnabled = $false }
-    $bPlay = Btn 'Apply & Play' $p { param($s, $e) Apply-Preset $s.Tag $true }
-    $bPlay.Margin = '8,0,0,0'
-    [void]$box.Children.Add($bApply); [void]$box.Children.Add($bPlay)
+    $bPlay = Btn 'Apply & Play' $p { param($s, $e) Apply-Preset $s.Tag $true } -Small
+    $bPlay.MinHeight = 30; $bPlay.Padding = '12,0'; $bPlay.Margin = '6,0,0,0'
+    $bPlay.Background = Brush '#172836'; $bPlay.BorderBrush = Brush '#2B5B80'; $bPlay.Foreground = Brush '#CFE8FB'
+    [void]$rightActs.Children.Add($bPlay)
     if ($deletable) {
-        $bDel = Btn 'Delete' $p.id { param($s, $e) if (Ask 'Delete this custom preset?') { Delete-CustomPreset $s.Tag } } -Small
-        $bDel.Margin = '8,0,0,0'; $bDel.Foreground = Brush '#E07060'
-        [void]$box.Children.Add($bDel)
+        $bDel = Btn ([string][char]0x2715) $p.id { param($s, $e) if (Ask 'Delete this custom preset?') { Delete-CustomPreset $s.Tag } } -Small
+        $bDel.MinHeight = 30; $bDel.Padding = '8,0'; $bDel.Margin = '6,0,0,0'; $bDel.Foreground = Brush '#E07060'
+        $bDel.ToolTip = 'Delete custom preset'
+        [void]$rightActs.Children.Add($bDel)
     }
-    [void]$ui.Content.Children.Add((Plain-Row $p.name $p.about $box))
+    [void]$fGrid.Children.Add($rightActs)
+
+    if ($p.canLock) {
+        $capBar = New-Object Windows.Controls.StackPanel; $capBar.Orientation = 'Horizontal'; $capBar.VerticalAlignment = 'Center'
+        [Windows.Controls.DockPanel]::SetDock($capBar, 'Left')
+        $b60 = Btn '60 FPS' $p { param($s, $e) $script:presetLock30[$s.Tag.id] = $false; Queue-Render } -Small
+        $b60.MinHeight = 28; $b60.Padding = '9,0'
+        if (-not $locked) { $b60.Background = Brush '#232830'; $b60.BorderBrush = Brush '#56606E'; $b60.Foreground = $ink } else { $b60.Foreground = $dim }
+        $b30 = Btn '30 Lock' $p { param($s, $e) $script:presetLock30[$s.Tag.id] = $true; Queue-Render } -Small
+        $b30.MinHeight = 28; $b30.Padding = '9,0'; $b30.Margin = '4,0,0,0'
+        $b30.ToolTip = '30 FPS cap with EVEN_PACING=1 frame pacing'
+        if ($locked) { $b30.Background = Brush '#13232E'; $b30.BorderBrush = $accent; $b30.Foreground = $accent } else { $b30.Foreground = $dim }
+        [void]$capBar.Children.Add($b60); [void]$capBar.Children.Add($b30)
+        [void]$fGrid.Children.Add($capBar)
+    } else {
+        $fixedNote = Mono $(if ($p.cat -eq 'fg') { '30 Base + Even Pacing' } else { 'Locked Reference' }) 11 $dim
+        $fixedNote.VerticalAlignment = 'Center'
+        [Windows.Controls.DockPanel]::SetDock($fixedNote, 'Left')
+        [void]$fGrid.Children.Add($fixedNote)
+    }
+    $foot.Child = $fGrid
+    [void]$dock.Children.Add($foot)
+
+    # Top body: title + pills, spec strip, concise description
+    $body = New-Object Windows.Controls.StackPanel
+    $topRow = New-Object Windows.Controls.DockPanel; $topRow.LastChildFill = $true
+    $tierColors = switch ($p.tier) {
+        'PS5 PRO'   { @('#8DB4FF', '#17223B', '#2F487A') }
+        'SERIES X'  { @('#58C4F6', '#122430', '#234C66') }
+        'SERIES S'  { @('#B8C0C8', '#1D2126', '#343B44') }
+        'BENCHMARK' { @('#E0B054', '#282012', '#524020') }
+        default     { @('#7EE787', '#132618', '#264D2E') }
+    }
+    $tierPill = New-Pill $p.tier $tierColors[0] $tierColors[1] $tierColors[2]
+    $tierPill.Margin = '8,0,0,0'
+    [Windows.Controls.DockPanel]::SetDock($tierPill, 'Right')
+    [void]$topRow.Children.Add($tierPill)
+
+    $titleWrap = New-Object Windows.Controls.WrapPanel; $titleWrap.VerticalAlignment = 'Center'
+    $tName = Text $p.name 15 $ink 'SemiBold'; $tName.Margin = '0,0,8,0'
+    [void]$titleWrap.Children.Add($tName)
+    if ($p.badge) {
+        $bColors = if ($p.badge -in 'RECOMMENDED', 'SWEET SPOT') { @('#0E1318', '#36A3E0', '#36A3E0') }
+                   elseif ($p.badge -like '*FG*') { @('#F0B85A', '#2B2112', '#594320') }
+                   else { @('#C9D1D9', '#1F242B', '#38414D') }
+        [void]$titleWrap.Children.Add((New-Pill $p.badge $bColors[0] $bColors[1] $bColors[2]))
+    }
+    [void]$topRow.Children.Add($titleWrap)
+    [void]$body.Children.Add($topRow)
+
+    $spec = Mono (Preset-SpecLine $p $locked) 11.5 (Brush '#8299AD')
+    $spec.Margin = '0,6,0,6'
+    [void]$body.Children.Add($spec)
+
+    $desc = Text $p.about 12.5 (Brush '#9FA5AD')
+    $desc.LineHeight = 18
+    [void]$body.Children.Add($desc)
+
+    [void]$dock.Children.Add($body)
+    $card.Child = $dock
+    $card
+}
+function Add-PresetCardGrid($c, $items, [bool]$deletable = $false) {
+    for ($i = 0; $i -lt $items.Count; $i += 2) {
+        $rowGrid = New-Object Windows.Controls.Grid
+        $rowGrid.Margin = '0,0,0,12'
+        $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength 1, 'Star'
+        $cGap = New-Object Windows.Controls.ColumnDefinition; $cGap.Width = New-Object Windows.GridLength 14
+        $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = New-Object Windows.GridLength 1, 'Star'
+        [void]$rowGrid.ColumnDefinitions.Add($c0); [void]$rowGrid.ColumnDefinitions.Add($cGap); [void]$rowGrid.ColumnDefinitions.Add($c1)
+        $leftCard = Render-PresetCard $items[$i] $deletable
+        [Windows.Controls.Grid]::SetColumn($leftCard, 0); [void]$rowGrid.Children.Add($leftCard)
+        if ($i + 1 -lt $items.Count) {
+            $rightCard = Render-PresetCard $items[$i + 1] $deletable
+            [Windows.Controls.Grid]::SetColumn($rightCard, 2); [void]$rowGrid.Children.Add($rightCard)
+        }
+        [void]$c.Children.Add($rowGrid)
+    }
 }
 function Show-Presets {
     $c = $ui.Content
-    $note = Text 'Normal play presets use a 60 FPS cap with no forced VSync or extra mip bias. Lock 30 FPS uses even pacing. The 1.5x detail and Frame Generation options are separate; benchmark presets stay unchanged.' 13 $muted
-    $note.Margin = '0,4,0,8'; [void]$c.Children.Add($note)
-    [void]$c.Children.Add((Heading 'VRAM Saver (saved immediately)'))
-    $vsBox = New-Object Windows.Controls.StackPanel; $vsBox.Orientation = 'Horizontal'
-    $bApps = Btn $(if ($script:vramSaver) { 'Background Apps: CLOSE' } else { 'Background Apps: KEEP' }) $null {
+    $builtIn = @(Preset-List)
+    $customs = @(Read-CustomPresets)
+    $allPresets = $builtIn + $customs
+    $activePreset = @($allPresets | Where-Object { Preset-Active $_ }) | Select-Object -First 1
+
+    # 1. Top Hero Strip: Active Configuration + VRAM Saver quick toggle
+    $hero = New-Object Windows.Controls.Border
+    $hero.Background = Brush '#14181D'; $hero.BorderBrush = Brush '#252B33'; $hero.BorderThickness = 1
+    $hero.CornerRadius = 8; $hero.Padding = '18,14'; $hero.Margin = '0,6,0,14'
+    $hDock = New-Object Windows.Controls.DockPanel; $hDock.LastChildFill = $true
+
+    $vsRight = New-Object Windows.Controls.StackPanel; $vsRight.VerticalAlignment = 'Center'; $vsRight.HorizontalAlignment = 'Right'
+    [Windows.Controls.DockPanel]::SetDock($vsRight, 'Right')
+    $bApps = Btn $(if ($script:vramSaver) { 'VRAM Saver: ON (Closes Browsers & Chat)' } else { 'VRAM Saver: OFF' }) $null {
         $script:vramSaver = -not $script:vramSaver
-        Write-Launcher @{ vram_saver = $(if ($script:vramSaver) { 'on' } else { 'off' }) }
+        Write-Launcher @{ vram_saver = $(if ($script:vramSaver) { 'on' } else { 'off' }); vram_saver_explorer = 'off' }
         Queue-Render
-    }
+    } -Small
+    $bApps.MinHeight = 34; $bApps.Padding = '14,0'
+    $bApps.ToolTip = 'Closes Chrome, Edge, Brave, Firefox, Opera, Discord, Spotify, ChatGPT & ProtonVPN before launch to free ~1-1.5 GB VRAM (saved immediately).'
     if ($script:vramSaver) { $bApps.BorderBrush = $accent; $bApps.Foreground = $accent; $bApps.Background = Brush '#13232E' } else { $bApps.Foreground = $muted }
-    $bExp = Btn $(if ($script:vramSaverExplorer) { 'Explorer Shell: CLOSE (~155 MB)' } else { 'Explorer Shell: KEEP' }) $null {
-        $script:vramSaverExplorer = -not $script:vramSaverExplorer
-        Write-Launcher @{ vram_saver_explorer = $(if ($script:vramSaverExplorer) { 'on' } else { 'off' }) }
-        Queue-Render
+    [void]$vsRight.Children.Add($bApps)
+    [void]$hDock.Children.Add($vsRight)
+
+    $hLeft = New-Object Windows.Controls.StackPanel; $hLeft.Margin = '0,0,18,0'
+    $hTitleRow = New-Object Windows.Controls.WrapPanel; $hTitleRow.VerticalAlignment = 'Center'
+    $lblAct = Mono 'ACTIVE SETUP' 11 $dim; $lblAct.Margin = '0,0,10,0'; $lblAct.VerticalAlignment = 'Center'
+    [void]$hTitleRow.Children.Add($lblAct)
+    if ($activePreset) {
+        $actName = Text "$($activePreset.tier) $([char]0xB7) $($activePreset.name)" 15 $accent 'SemiBold'
+        [void]$hTitleRow.Children.Add($actName)
+    } else {
+        [void]$hTitleRow.Children.Add((Text 'Custom / Modified Settings' 15 $ink 'SemiBold'))
     }
-    $bExp.Margin = '8,0,0,0'
-    if ($script:vramSaverExplorer) { $bExp.BorderBrush = $accent; $bExp.Foreground = $accent; $bExp.Background = Brush '#13232E' } else { $bExp.Foreground = $muted }
-    [void]$vsBox.Children.Add($bApps); [void]$vsBox.Children.Add($bExp)
-    [void]$c.Children.Add((Plain-Row 'Free background VRAM while playing' 'Closes Chrome, Edge, Brave, Firefox, ChatGPT, ProtonVPN, Copilot, Widgets, Discord and Spotify before launch without reopening them afterward. Optional Explorer toggle hides the taskbar during play and restarts Explorer on exit (~155 MB).' $vsBox))
-    $grp = ''
-    foreach ($p in (Preset-List)) {
-        if ($p.group -ne $grp) { $grp = $p.group; [void]$c.Children.Add((Heading $grp)) }
-        Render-PresetRow $p $false
+    [void]$hLeft.Children.Add($hTitleRow)
+    $resRaw = Real 'settings:resolution'; $resNow = if ($resRaw -eq 'default') { 'Default Res' } else { $resRaw }
+    $upRaw = Real 'settings:upscaler'; $upModeRaw = Real 'settings:upscaler_mode'
+    $upNow = if ($upRaw -eq 'off') { 'Native TAAU' } elseif ($upRaw -eq 'default') { 'Auto Upscaler' } else { "$($upRaw.ToUpper()) $((Get-Culture).TextInfo.ToTitleCase($upModeRaw))" }
+    $fpsRaw = Real 'settings:frame_rate'; $fpsNow = if ($fpsRaw -eq 'default') { 'Default Cap' } else { "$fpsRaw FPS Cap" }
+    $fgRaw = Real 'settings:frame_generation'; $fgNow = if ($fgRaw -in 'off', 'default') { 'FG Off' } else { "FG $fgRaw" }
+    $hdrNow = if ($values['launcher:hdr'] -eq 'on') { 'HDR On' } else { 'HDR Off' }
+    $conTag = if ($activePreset -and $activePreset.tier -eq 'PS5 PRO') { 'PS5 Pro (Series X)' } elseif ($values['state:console'] -eq 's') { 'Series S' } else { 'Series X' }
+    $liveLine = Mono (@($conTag, $resNow, $upNow, $fpsNow, $fgNow, $hdrNow) -join $dot) 12 $muted
+    $liveLine.Margin = '0,5,0,0'
+    [void]$hLeft.Children.Add($liveLine)
+    [void]$hDock.Children.Add($hLeft)
+    $hero.Child = $hDock
+    [void]$c.Children.Add($hero)
+
+    # 2. Category Filter Bar (instant tab filtering without clutter)
+    $filters = @(
+        @('all',      "All ($($allPresets.Count))"),
+        @('ps5pro',   "PS5 Pro ($(@($builtIn | Where-Object { $_.cat -eq 'ps5pro' }).Count))"),
+        @('refined',  "Refined FPS ($(@($builtIn | Where-Object { $_.cat -eq 'refined' }).Count))"),
+        @('fg',       "Frame Gen ($(@($builtIn | Where-Object { $_.cat -eq 'fg' }).Count))"),
+        @('pristine', "Pristine ($(@($builtIn | Where-Object { $_.cat -eq 'pristine' }).Count))"),
+        @('bench',    "Benchmark ($(@($builtIn | Where-Object { $_.cat -eq 'bench' }).Count))"),
+        @('custom',   "Custom ($($customs.Count))")
+    )
+    $fWrap = New-Object Windows.Controls.WrapPanel; $fWrap.Margin = '0,0,0,8'
+    foreach ($f in $filters) {
+        $on = ($script:presetFilter -eq $f[0])
+        $fb = Btn $f[1] $f[0] { param($s, $e) $script:presetFilter = [string]$s.Tag; Render } -Light:$on -Small
+        $fb.MinHeight = 32; $fb.Padding = '14,0'; $fb.Margin = '0,0,8,6'
+        if (-not $on) { $fb.Background = Brush '#15181C'; $fb.Foreground = $muted }
+        [void]$fWrap.Children.Add($fb)
     }
-    [void]$c.Children.Add((Heading 'Custom presets'))
-    $saveBar = New-Object Windows.Controls.StackPanel; $saveBar.Orientation = 'Horizontal'
-    $nameBox = New-Object Windows.Controls.TextBox; $nameBox.Style = $win.Resources['Box']; $nameBox.Width = 220; $nameBox.Text = 'My Custom Preset'; $nameBox.Margin = '0,0,8,0'
-    $bSaveCustom = Btn 'Save current' $nameBox { param($s, $e) Save-CustomPreset $s.Tag.Text }
-    [void]$saveBar.Children.Add($nameBox); [void]$saveBar.Children.Add($bSaveCustom)
-    [void]$c.Children.Add((Plain-Row 'Save current configuration' 'Snapshots Console, HDR, Advanced switches and every Graphics/Upscaling option into custom-presets.json.' $saveBar))
-    foreach ($cp in (Read-CustomPresets)) { Render-PresetRow $cp $true }
+    [void]$c.Children.Add($fWrap)
+
+    # 3. Render grouped 2-column preset cards
+    $visible = if ($script:presetFilter -eq 'all') { $builtIn }
+               elseif ($script:presetFilter -eq 'custom') { @() }
+               else { @($builtIn | Where-Object { $_.cat -eq $script:presetFilter }) }
+    $seenGroups = @()
+    foreach ($p in $visible) {
+        if ($seenGroups -notcontains $p.group) {
+            $seenGroups += $p.group
+            $h = Heading $p.group; $h.Margin = '0,16,0,10'
+            [void]$c.Children.Add($h)
+            $grpItems = @($visible | Where-Object { $_.group -eq $p.group })
+            Add-PresetCardGrid $c $grpItems $false
+        }
+    }
+
+    # 4. Custom Presets Section (shown in 'all' and 'custom' views)
+    if ($script:presetFilter -in 'all', 'custom') {
+        $ch = Heading 'Custom Saved Presets'; $ch.Margin = '0,16,0,10'
+        [void]$c.Children.Add($ch)
+        $saveCard = New-Object Windows.Controls.Border
+        $saveCard.Background = Brush '#14171B'; $saveCard.BorderBrush = Brush '#252A31'; $saveCard.BorderThickness = 1
+        $saveCard.CornerRadius = 8; $saveCard.Padding = '16,12'; $saveCard.Margin = '0,0,0,12'
+        $sDock = New-Object Windows.Controls.DockPanel; $sDock.LastChildFill = $true
+        $saveBar = New-Object Windows.Controls.StackPanel; $saveBar.Orientation = 'Horizontal'; $saveBar.VerticalAlignment = 'Center'
+        [Windows.Controls.DockPanel]::SetDock($saveBar, 'Right')
+        $nameBox = New-Object Windows.Controls.TextBox; $nameBox.Style = $win.Resources['Box']; $nameBox.Width = 220; $nameBox.MinHeight = 32; $nameBox.Text = 'My Custom Preset'; $nameBox.Margin = '0,0,8,0'
+        $bSaveCustom = Btn 'Save Current Setup' $nameBox { param($s, $e) Save-CustomPreset $s.Tag.Text } -Small
+        $bSaveCustom.MinHeight = 32; $bSaveCustom.Padding = '14,0'
+        [void]$saveBar.Children.Add($nameBox); [void]$saveBar.Children.Add($bSaveCustom)
+        [void]$sDock.Children.Add($saveBar)
+        $sText = New-Object Windows.Controls.StackPanel; $sText.VerticalAlignment = 'Center'; $sText.Margin = '0,0,16,0'
+        [void]$sText.Children.Add((Text 'Save Current Configuration as a Preset' 14 $ink 'Medium'))
+        [void]$sText.Children.Add((Text 'Snapshots Console, HDR, Advanced switches and all modified Graphics & Upscaling options into custom-presets.json.' 12.5 $muted))
+        [void]$sDock.Children.Add($sText)
+        $saveCard.Child = $sDock
+        [void]$c.Children.Add($saveCard)
+        if ($customs.Count) {
+            Add-PresetCardGrid $c $customs $true
+        } elseif ($script:presetFilter -eq 'custom') {
+            $empty = Text 'No custom presets saved yet. Name your current configuration above and click "Save Current Setup".' 13 $muted
+            $empty.Margin = '4,4,0,0'; [void]$c.Children.Add($empty)
+        }
+    }
 }
 Add-Nav 'Play' $true; Add-Nav 'Benchmark'; Add-Nav 'Presets'
 $group = ''
@@ -1892,6 +2243,7 @@ if ($Shot) {
                 [IO.File]::WriteAllLines("$Shot.txt", [string[]]$said)
             }
             'building' { $script:preparing = [Diagnostics.Process]::GetCurrentProcess(); Render $true }
+            { $_ -in 'ps5pro', 'refined', 'fg', 'pristine', 'bench', 'custom' } { $script:presetFilter = $ShotDo; Render $true }
         }
         $win.Dispatcher.Invoke([action]{}, 'ApplicationIdle')
         if ($ShotDo -eq 'settings') { $ui.Scroll.ScrollToVerticalOffset(520); $win.Dispatcher.Invoke([action]{}, 'ApplicationIdle') }

@@ -258,19 +258,29 @@ New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $lo
 $log = Join-Path $logs 'play.log'
 
 # logs\system.log: the hardware and Windows of this PC, for bug reports (no user or machine names).
+# Refresh hardware WMI queries at most once per 24 hours so repeated launches avoid ~1.5 s WMI overhead.
+$sysLogPath = Join-Path $logs 'system.log'
 try {
-    $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Virtual|Remote' }
-    $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
-    $os = Get-CimInstance Win32_OperatingSystem
-    $sys = @(
-        "graphics: " + (($gpu | ForEach-Object { "$($_.Name) (driver $($_.DriverVersion))" }) -join '; ')
-        "cpu:      $cpu"
-        ("ram:      {0:N1} GB, commit limit (RAM + page file) {1:N1} GB" -f ($os.TotalVisibleMemorySize / 1MB), ($os.TotalVirtualMemorySize / 1MB))
-        "windows:  $($os.Caption) $($os.Version) (build $($os.BuildNumber))"
-        "console:  Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
-        "options:  " + (($opt.Keys | Sort-Object | ForEach-Object { "$_=$($opt[$_])" }) -join ' ')
-    )
-    Set-Content -Path (Join-Path $logs 'system.log') -Value $sys -Encoding utf8
+    $refreshSys = -not (Test-Path -LiteralPath $sysLogPath -PathType Leaf) -or ((Get-Date) - (Get-Item -LiteralPath $sysLogPath).LastWriteTime).TotalHours -ge 24
+    if ($refreshSys) {
+        $gpu = Get-CimInstance Win32_VideoController | Where-Object { $_.Name -notmatch 'Basic|Virtual|Remote' }
+        $cpu = (Get-CimInstance Win32_Processor | Select-Object -First 1).Name
+        $os = Get-CimInstance Win32_OperatingSystem
+        $sys = @(
+            "graphics: " + (($gpu | ForEach-Object { "$($_.Name) (driver $($_.DriverVersion))" }) -join '; ')
+            "cpu:      $cpu"
+            ("ram:      {0:N1} GB, commit limit (RAM + page file) {1:N1} GB" -f ($os.TotalVisibleMemorySize / 1MB), ($os.TotalVirtualMemorySize / 1MB))
+            "windows:  $($os.Caption) $($os.Version) (build $($os.BuildNumber))"
+            "console:  Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
+            "options:  " + (($opt.Keys | Sort-Object | ForEach-Object { "$_=$($opt[$_])" }) -join ' ')
+        )
+        Set-Content -Path $sysLogPath -Value $sys -Encoding utf8
+    } else {
+        $sysLines = @(Get-Content -LiteralPath $sysLogPath -ErrorAction SilentlyContinue | Where-Object { $_ -notmatch '^(console|options):' })
+        $sysLines += "console:  Xbox Series $(if ($SeriesS) { 'S' } else { 'X' })"
+        $sysLines += "options:  " + (($opt.Keys | Sort-Object | ForEach-Object { "$_=$($opt[$_])" }) -join ' ')
+        Set-Content -Path $sysLogPath -Value $sysLines -Encoding utf8
+    }
 } catch { }
 # Series S: the game's global illumination is "low" there, whose bounce lighting flickers in dark patches
 # (larp-amd issue 414; MrEikka/jaxe's testers too); "medium" does not and costs about 1 fps. Put in once
@@ -420,8 +430,27 @@ function Enter-VramSaver {
     }
 
     if ($CloseApps) {
+        # Signal all graceful windows first and share one bounded 2 s drain window
+        # instead of blocking up to 2 s sequentially per browser/app.
+        $gracefulNames = @($targets | Where-Object { $_.graceful } | ForEach-Object { [string]$_.proc })
+        foreach ($name in $gracefulNames) {
+            foreach ($proc in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+                try {
+                    if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $null = $proc.CloseMainWindow() }
+                } catch {}
+            }
+        }
+        $deadline = (Get-Date).AddMilliseconds(2000)
+        while ((Get-Date) -lt $deadline) {
+            $stillOpen = $false
+            foreach ($name in $gracefulNames) {
+                if (@(Get-Process -Name $name -ErrorAction SilentlyContinue).Count -gt 0) { $stillOpen = $true; break }
+            }
+            if (-not $stillOpen) { break }
+            Start-Sleep -Milliseconds 150
+        }
         foreach ($t in $targets) {
-            Stop-TargetProcess -ProcessName $t.proc -Graceful ([bool]$t.graceful)
+            Get-Process -Name $t.proc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
         }
     }
     if ($CloseExplorer) {
@@ -497,8 +526,14 @@ if ($BenchRuns -gt 0) {
 }
     $p.WaitForExit()
     if (Test-Path -LiteralPath "$log.err") {
-        Get-Content "$log.err" | Add-Content $log
-        Remove-Item -LiteralPath "$log.err"
+        try {
+            $inFs = [IO.File]::Open("$log.err", [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+            try {
+                $outFs = [IO.File]::Open($log, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+                try { $inFs.CopyTo($outFs) } finally { $outFs.Dispose() }
+            } finally { $inFs.Dispose() }
+        } catch {}
+        Remove-Item -LiteralPath "$log.err" -Force -ErrorAction SilentlyContinue
     }
     $exitCode = $p.ExitCode
 } finally {

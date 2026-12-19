@@ -2057,27 +2057,108 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// One process-wide host. Only the first failing thread queries DRED, and it
+/// keeps ownership through the fatal callback so a concurrent failure on a
+/// copy, upload or fence-wait thread cannot terminate the process mid-report.
+struct DredGate {
+    owner: std::sync::atomic::AtomicU32,
+    finished: std::sync::atomic::AtomicBool,
+}
+
+const DRED_WAIT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+impl DredGate {
+    const fn new() -> Self {
+        Self {
+            owner: std::sync::atomic::AtomicU32::new(0),
+            finished: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn report<T>(
+        &self,
+        timeout: std::time::Duration,
+        collect: impl FnOnce() -> String,
+        finish: impl FnOnce(String) -> T,
+    ) -> T {
+        let thread = thread_id();
+        let Err(owner) = self.owner.compare_exchange(0, thread, Ordering::Relaxed, Ordering::Relaxed) else {
+            struct Writer<'a>(&'a std::sync::atomic::AtomicBool);
+            impl Drop for Writer<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _writer = Writer(&self.finished);
+            let data = collect();
+            if !data.is_empty() {
+                tracing::error!("device removal: DRED{data}");
+            }
+            return finish(data);
+        };
+        let start = std::time::Instant::now();
+        while !self.finished.load(Ordering::Acquire) {
+            if owner == thread {
+                return finish("; DRED already in progress on this thread".into());
+            }
+            if start.elapsed() >= timeout {
+                return finish("; timed out waiting for DRED on another thread".into());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        finish("; another thread handled DRED".into())
+    }
+}
+
+fn removal_text(mut text: String, data: &str, notes: &str, reason: &str) -> String {
+    text.push_str(data);
+    text.push_str(notes);
+    // Keep the removal reason last before debug-layer messages for launcher diagnostics.
+    text.push_str(&format!("; device removed: {reason}"));
+    text
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
+    fail_runs(&[], what)
+}
+
+pub(crate) fn fail_runs(runs: &[&HostList], what: std::fmt::Arguments) -> ! {
+    static DRED: DredGate = DredGate::new();
     let mut text = what.to_string();
-    let mut removed = false;
-    if let Some(host) = host() {
-        // SAFETY: a plain query.
+    // Never start or wait for device initialization from a failure handler.
+    if let Some(host) = HOST.get().and_then(|h| h.as_ref()) {
+        // SAFETY: a plain query on the published device.
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            text.push_str(&format!("; device removed: {e}"));
-            // A copy/upload/view thread can discover the removal before a
-            // submitting thread does. Collect DRED here too, or that first
-            // failure loses the fault address and command-list breadcrumbs.
-            if dred_on() && !has_dred_report(&text) {
-                text.push_str(&host.removal_data(&[]));
-            }
-            log_removal_context();
-            let stopped = std::mem::take(&mut *STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()));
-            crate::shader_cache::learn_from_removal(&stopped);
+            let reason = e.to_string();
+            let already_has_dred = has_dred_report(&text);
+            DRED.report(
+                DRED_WAIT,
+                || {
+                    if dred_on() && !already_has_dred {
+                        host.removal_data(runs)
+                    } else {
+                        String::new()
+                    }
+                },
+                |data| {
+                    let mut text = removal_text(text, &data, &last_notes(runs), &reason);
+                    log_removal_context();
+                    let stopped = std::mem::take(&mut *STOPPED_PIXEL_PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()));
+                    crate::shader_cache::learn_from_removal(&stopped);
+                    finish_failure_log(Some(host), &mut text, true)
+                },
+            )
         }
+        finish_failure_log(Some(host), &mut text, false)
+    }
+    finish_failure_log(None, &mut text, false)
+}
+
+fn finish_failure_log(host: Option<&Host>, text: &mut String, removed: bool) -> ! {
+    if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -2104,7 +2185,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         std::thread::sleep(std::time::Duration::from_secs(6));
     }
     match ON_FAILURE.get() {
-        Some(report) => report(&text),
+        Some(report) => report(text),
         None => std::process::abort(),
     }
 }
@@ -2133,6 +2214,21 @@ fn failure_text_detects_existing_dred_report() {
         assert!(has_dred_report(report), "{report}");
     }
     assert!(!has_dred_report("host GPU device removed after a submission"));
+}
+
+#[cfg(test)]
+#[test]
+fn dred_gate_serializes_concurrent_reporters_and_keeps_reason_last() {
+    let gate = DredGate::new();
+    let report = |reason: &str, collect: fn() -> String| {
+        gate.report(DRED_WAIT, collect, |data| {
+            removal_text("signal failed".into(), &data, "; list 0 notes unavailable", reason)
+        })
+    };
+    let winner = report("Hung (0x887A0006)", || "; breadcrumbs".into());
+    assert_eq!(winner, "signal failed; breadcrumbs; list 0 notes unavailable; device removed: Hung (0x887A0006)");
+    let loser = report("Reset (0x887A0007)", || panic!("collected twice"));
+    assert_eq!(loser, "signal failed; another thread handled DRED; list 0 notes unavailable; device removed: Reset (0x887A0007)");
 }
 
 /// `VKD3D_CONFIG`, if it asks vkd3d-proton for its fault report or its
@@ -2355,6 +2451,9 @@ fn create() -> windows::core::Result<Host> {
                 byte_offset_views,
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 rdna2,
+                loop_tails = larp_shader::emit::loop_tails(),
+                loop_fold = ?larp_shader::emit::loop_fold(),
+                cse_local = larp_shader::emit::cse_local_default_mode(),
                 heap_first_lane = larp_shader::emit::heap_first_lane(),
                 heap_nonuniform = ?larp_shader::emit::heap_nonuniform_programs()
                     .iter()
@@ -10270,7 +10369,7 @@ impl Host {
             // plans have run, and their dwords are given to no other plan
             // before these are done with (`card_done`).
             let differs = unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) };
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = FastSet::default();
             for plan in plans {
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -10610,13 +10709,14 @@ impl Host {
                     // first unfinished flight names it, [`wait_card`].)
                     say_flights(&flights, "landing at the removal", 3, true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
-                    fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
-                        flights.len(),
-                        runs.len(),
-                        self.removal_data(&runs),
-                        last_notes(&runs)
-                    ));
+                    fail_runs(
+                        &runs,
+                        format_args!(
+                            "host GPU device removed after {} submissions sent ahead of {} lists",
+                            flights.len(),
+                            runs.len(),
+                        ),
+                    );
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
@@ -10750,7 +10850,7 @@ impl Host {
         &self,
         plan: &CardPlan,
         submitted: &mut [u64; 2],
-        seen: &mut std::collections::HashSet<(usize, usize, usize)>,
+        seen: &mut FastSet<(usize, usize, usize)>,
     ) {
         let _zone = larp_tracy::zone!("card copies back");
         if plan.ranges.is_empty() {
@@ -12323,12 +12423,10 @@ impl Host {
                 let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
+            fail_runs(
+                runs,
+                format_args!("host GPU device removed after a submission of {} lists", runs.len()),
+            );
         }
         // Removal can wake fence waiters too. As in relay_land, check the
         // device before letting other threads reclaim this submission's holds.
@@ -12343,7 +12441,7 @@ impl Host {
         // For copies in the card's memory the compare has run there: the
         // pieces that differ are fetched and merged.
         if let Some(card) = &card {
-            self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
+            self.card_back(card, &mut submitted, &mut FastSet::default());
         }
         hand_back(&back);
         if let Some(card) = card {
@@ -12413,7 +12511,16 @@ impl Host {
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
         unsafe {
-            if let Ok(fault) = dred.GetPageFaultAllocationOutput1()
+            let mut fault = dred.GetPageFaultAllocationOutput1();
+            let mut crumbs = dred.GetAutoBreadcrumbsOutput();
+            let has_fault = fault.as_ref().is_ok_and(|f| f.PageFaultVA != 0);
+            let has_lists = crumbs.as_ref().is_ok_and(|c| !c.pHeadAutoBreadcrumbNode.is_null());
+            if dred_hw_on() && !has_fault && !has_lists {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                fault = dred.GetPageFaultAllocationOutput1();
+                crumbs = dred.GetAutoBreadcrumbsOutput();
+            }
+            if let Ok(fault) = fault
                 && fault.PageFaultVA != 0
             {
                 let va = fault.PageFaultVA;
@@ -12445,7 +12552,7 @@ impl Host {
             }
             // The plain output: the extended one (with marker texts) came
             // back without stopped lists on this host.
-            let crumbs = match dred.GetAutoBreadcrumbsOutput() {
+            let crumbs = match crumbs {
                 Ok(crumbs) => crumbs,
                 Err(e) => {
                     text.push_str(&format!("; no breadcrumbs ({e})"));
@@ -12673,6 +12780,8 @@ impl Host {
 impl Drop for HostList {
     fn drop(&mut self) {
         self.finish_pending_close();
+        #[cfg(feature = "diagnostics")]
+        crate::texlevels::reset(std::ptr::from_ref(self) as usize);
     }
 }
 
@@ -12969,6 +13078,18 @@ impl HostList {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
             (c.1, c.2) = (0, false);
+        }
+        // The next submission only clears these vectors if their dirty bits
+        // are set. Discard the old ranges before a new recording can set them
+        // again and append to the previous submission's entries.
+        if dirty & DIRTY_CARD_DECLARED != 0 {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_CLOSED != 0 {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if dirty & DIRTY_CARD_FILLS != 0 {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_NOTES != 0 {
             self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();

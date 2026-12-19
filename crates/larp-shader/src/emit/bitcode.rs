@@ -10,6 +10,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
 mod pairs;
+mod tails;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
@@ -1075,6 +1076,17 @@ impl Module {
     /// The blocks block `b` branches to.
     fn successors(&self, b: usize) -> Succs {
         successors(self.blocks[b].term)
+    }
+
+    /// Which blocks are reachable from entry block `0` (used by `tails` tests).
+    #[cfg(test)]
+    pub(super) fn reached(&self) -> Vec<bool> {
+        let (rpo, ..) = self.analyze();
+        let mut out = vec![false; self.blocks.len()];
+        for b in rpo {
+            out[b] = true;
+        }
+        out
     }
 
     /// `LARP_JOIN_EDGES` (on by default on Windows, `super::join_edges`): a block with no phi

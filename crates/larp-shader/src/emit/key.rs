@@ -26,7 +26,7 @@
 use std::sync::OnceLock;
 
 /// Raised for a change to what the translation makes on every host.
-pub const EPOCH: u32 = 2;
+pub const EPOCH: u32 = 3;
 
 /// The code paths only some hosts take, each with its revision ([`active`]
 /// says which a host takes). Raised for a change to what that path makes.
@@ -57,6 +57,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     ("native_half_ops", 1),
     ("native_min_max", 1),
     ("rdna4", 1),
+    ("loop_tails", 1),
+    ("cse_local_rdna2", 1),
 ];
 
 /// Whether this host takes the path of the revision named `name`; one not
@@ -78,6 +80,8 @@ fn takes(name: &str) -> bool {
         "native_half_ops" => super::half_convert::native_ops(),
         "native_min_max" => super::half_convert::native_min_max(),
         "rdna4" => lower::host_is_rdna4(),
+        "loop_tails" => super::loop_tails(),
+        "cse_local_rdna2" => super::cse_local_default_mode() != 0,
         _ => true,
     }
 }
