@@ -1,4 +1,5 @@
 # The new launcher window (WPF, Windows PowerShell 5.1): the Play page, the benchmark, every option of the
+# Package location: <Root>\bin\launcher2.ps1 (invoked by <Root>\launcher.cmd).
 # in-game menu (F10), the keys, the fixes of options.ini and the tools, with a search over all options.
 # The options and their values come from launcher-options.json beside this file, made from the game's
 # settings table (optionen-bauen.py), so the launcher offers what F10 offers. The files written are

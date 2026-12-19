@@ -1,4 +1,5 @@
 # Starts the game with the program in this folder, in its window, and waits for it to end. Started by
+# Package location: <Root>\bin\launch2.ps1 (beside larp.exe and launcher2.ps1).
 # series-x.cmd (the game sees an Xbox Series X) and series-s.cmd (which passes -SeriesS); both hand on
 # -Intro, which keeps the game's intro video.
 #

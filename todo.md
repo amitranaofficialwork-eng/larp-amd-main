@@ -31,8 +31,8 @@
 
 ## Pending On-Hardware Validation (`Pass 18` · `0%` Shader Cache Rebuild Needed · 19 December 2026)
 
-- [x] **Release binary build (`d869f10`) & 2h 21m crash-free soak:** Completed (`354,919` frames, `0` crashes, `EPOCH = 3` shader cache already warm — **do NOT delete `cache\shaders` for Pass 18**).
-- [ ] **Quick 10s incremental `cargo build --release -p larp` + deploy `bin\larp.exe`, `launcher2.ps1`, `launch2.ps1`, `launcher.ini` to `E:\Archives\larp-amd-4.7.3 - Amit`:** Apply **`Series X · 1440p Balanced + 2x FG`** (or **`PS5 Pro · 1440p Balanced + 2x FG`**) in `launcher2.ps1`, enable XMP/EXPO (`5600 MT/s`) in BIOS + System-managed pagefile, and verify `0` 2-second freezes, high `HEAP_DIRECT` in-place %, and locked 60 FPS output.
+- [x] **Release binary build (`d869f10` + `d114e75`) & two crash-free soaks (`2h 21m` + `54m 09s`):** Completed (`123,843+` frames at `1440p Quality` on `d114e75`: `0` crashes, `0` 2-second freezes, `0` `>100 ms` post-load hitches, `2.20 ms` median CPU `prep_ms`, `99.7%` mean GPU busy, `5.4 s` warm PSO startup hold; RAM raised `4800 -> 5200 MT/s`).
+- [ ] **Sync Play Package Scripts/INIs (`E:\Archives\larp-amd-4.7.3 - Amit`) & Run Full Pass 18 Preset:** Copy `presets\launcher2.ps1` + `presets\launch2.ps1` -> `bin\`, `presets\launcher.ini` + `presets\options.ini` -> package root, and apply **`Series X · 1440p Balanced + 2x FG`** (`x_refined_1440_fsr_fg`) so `console = x` (`5,355 MB` ceiling), `HEAP_DIRECT_FAST=1`, `FRAME_CATCH_UP=1`, and `2x FG` activate together alongside `5200 MT/s` DDR5.
 - [ ] **3+ Warm Reference A/B Passes (`Reference · 1080p TAAU`, untouched baseline):** Capture `[MEASURED]` warm FPS, avg ms, `p99` (1% low) ms, `0.1%` low, `prep_ms`, VRAM headroom, and streaming refusal deltas against `Ref11_F66E` (`34.625 FPS`, `40.584 ms` P99).
 
 ## Pass 17 · Preset/INI/Launcher Bottleneck Removal, PS5 Pro Presets, UI Redesign & Hair Sun Shadows (`166cff7`–`d869f10`, 19 December 2026, `0%` extra shader rebuild)
