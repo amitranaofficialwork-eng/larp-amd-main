@@ -2,6 +2,7 @@
 
 use super::{CopySpan, copy_spans};
 
+#[derive(Clone, Copy)]
 pub(super) struct Upload {
     pub(super) to: usize,
     pub(super) from: usize,

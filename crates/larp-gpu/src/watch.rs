@@ -4271,9 +4271,9 @@ mod own_read_tests {
     fn listed_fallback_still_blocks_on_active_change() {
         let at = BASE + 0x100_0000;
         let change = title_memory_remapping(at, 8192);
-        assert!(read_listed_now(at + 4096, 16).is_none());
-        assert!(read_listed_now(at + 0x10_0000, 16).is_some());
+        assert!(read_listed_now(at + 4096, at + 4096 + 16).is_none());
+        assert!(read_listed_now(at + 0x10_0000, at + 0x10_0000 + 16).is_some());
         drop(change);
-        assert!(read_listed_now(at + 4096, 16).is_some());
+        assert!(read_listed_now(at + 4096, at + 4096 + 16).is_some());
     }
 }

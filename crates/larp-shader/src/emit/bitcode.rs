@@ -1078,17 +1078,6 @@ impl Module {
         successors(self.blocks[b].term)
     }
 
-    /// Which blocks are reachable from entry block `0` (used by `tails` tests).
-    #[cfg(test)]
-    pub(super) fn reached(&self) -> Vec<bool> {
-        let (rpo, ..) = self.analyze();
-        let mut out = vec![false; self.blocks.len()];
-        for b in rpo {
-            out[b] = true;
-        }
-        out
-    }
-
     /// `LARP_JOIN_EDGES` (on by default on Windows, `super::join_edges`): a block with no phi
     /// and no instruction that only jumps on (the lowering gives every forward edge into a
     /// join a block of its own, for what it computes on that edge, and most stay empty) is

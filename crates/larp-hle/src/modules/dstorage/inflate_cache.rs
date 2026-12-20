@@ -378,19 +378,30 @@ thread_local! {
             tag: 0,
             name: std::ptr::null(),
         };
-        let released = std::cell::Cell::new(false);
-        assert_eq!(
-            allocate_output(
+        for fail_again in [false, true] {
+            let released = std::cell::Cell::new(false);
+            let result = allocate_output(
                 &req,
-                |v, n| if released.get() { v.try_reserve_exact(n) } else { v.try_reserve_exact(isize::MAX as usize) },
+                |v, n| {
+                    if !fail_again && released.get() {
+                        v.try_reserve_exact(n)
+                    } else {
+                        v.try_reserve_exact(isize::MAX as usize)
+                    }
+                },
                 || {
                     released.set(true);
                     true
-                }
-            )
-            .unwrap_err(),
-            super::super::E_OUTOFMEMORY
-        );
+                },
+            );
+            assert!(released.get());
+            if fail_again {
+                assert_eq!(result.unwrap_err(), super::super::E_OUTOFMEMORY);
+            } else {
+                let data = result.unwrap();
+                assert!(data.is_empty() && data.capacity() >= 4096);
+            }
+        }
         let data = allocate_output(&req, Vec::try_reserve_exact, || panic!("unneeded release")).unwrap();
         assert!(data.is_empty() && data.capacity() >= 4096);
     }
@@ -400,8 +411,14 @@ thread_local! {
         fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8>>, HRESULT>> {
             match lookup_with_limit(request, limit) {
                 Lookup::Hit(bytes) => Some(Ok(bytes)),
-                Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0)
-                    .and_then(|source| miss.serve(request, &source).map(|opt| opt.unwrap()))),
+                Lookup::Miss(miss) => match super::super::unpacked_source(request, 0) {
+                    Ok(source) => match miss.serve(request, &source) {
+                        Ok(Some(bytes)) => Some(Ok(bytes)),
+                        Ok(None) => None,
+                        Err(hr) => Some(Err(hr)),
+                    },
+                    Err(hr) => Some(Err(hr)),
+                },
                 Lookup::Direct => None,
             }
         }

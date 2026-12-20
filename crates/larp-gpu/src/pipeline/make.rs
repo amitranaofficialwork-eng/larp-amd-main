@@ -3147,9 +3147,13 @@ mod tests {
         assert_eq!(pretranslate_worker_count(2, 2, Some(8 << 30), true, false), 0);
         assert_eq!(pretranslate_worker_count(12, 4, Some(8 << 30), false, false), 0);
         assert_eq!(pretranslate_worker_count(12, 4, Some(8 << 30), true, true), 0);
-        assert_eq!(pretranslate_worker_count(4, 2, Some(4 << 30), true, false), 1);
+        assert_eq!(pretranslate_worker_count(4, 2, Some(COMMIT_LOW), true, false), 0);
+        assert_eq!(
+            pretranslate_worker_count(4, 2, Some(COMMIT_LOW + PRETRANSLATE_PHYS_PER_WORKER), true, false),
+            1
+        );
         assert_eq!(pretranslate_worker_count(4, 2, Some(COMMIT_LOW - 1), true, false), 0);
-        assert_eq!(pretranslate_worker_count(12, 4, Some(4 << 30), true, false), 6);
+        assert_eq!(pretranslate_worker_count(12, 4, Some(6 << 30), true, false), 6);
         assert_eq!(
             pretranslate_worker_count(12, 4, Some(COMMIT_LOW + (512 << 20)), true, false),
             2

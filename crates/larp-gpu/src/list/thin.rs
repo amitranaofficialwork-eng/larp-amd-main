@@ -2111,6 +2111,7 @@ mod upload_tests {
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),
             syncs: std::sync::atomic::AtomicU32::new(0),
+            fresh_state: false,
             host_on_reset: false,
             thin: thin::Front::default(),
         });
