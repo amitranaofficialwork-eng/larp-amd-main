@@ -381,6 +381,8 @@ pub(crate) struct Shader {
     op_decls: std::collections::HashMap<String, V>,
     pub t: Types,
     pub pixel: bool,
+    /// True when the pixel shader discards via [`Self::kill_by_quad_mask`].
+    pub quad_mask: bool,
     /// A non-pixel descriptor handle was wrapped with `waveReadLaneFirst` as an AMD guard.
     first_lane_guarded: bool,
     pub inputs: Vec<SigElement>,
@@ -456,6 +458,7 @@ impl Shader {
 
     pub fn new(pixel: bool) -> Self {
         let mut m = Module::default();
+        m.pixel_stage = pixel;
         let void = m.void();
         let i1 = m.int(1);
         let i8 = m.int(8);
@@ -486,6 +489,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            quad_mask: false,
             first_lane_guarded: false,
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -932,6 +936,7 @@ impl Shader {
     /// target, no depth or stencil and stores nothing.
     pub fn kill_by_quad_mask(&mut self, block: usize, position: usize, mask: V) {
         use super::bitcode::{Bin, Cast, pred};
+        self.quad_mask = true;
         self.inputs[position].usage |= 0b11;
         let one = self.m.i32(1);
         let parity = |s: &mut Self, col: u8| {
@@ -977,6 +982,7 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            self.m.guard_material_work();
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -994,6 +1000,9 @@ impl Shader {
             }
             if used.wave_ops {
                 self.flags |= flags::WAVE_OPS;
+            }
+            if self.can_recover_early_depth(&used) && early_depth_recover() {
+                self.flags |= flags::EARLY_DEPTH;
             }
         }
         let mut resources = None;
@@ -1401,6 +1410,17 @@ impl Shader {
         container::build(&parts)
     }
 
+    /// True when a pixel shader has no discard, UAV/ROV writes, quad-mask kills,
+    /// or depth/stencil/coverage exports, so D3D12 can safely run early-Z.
+    fn can_recover_early_depth(&self, used: &super::bitcode::opt::Usage) -> bool {
+        self.pixel
+            && !self.quad_mask
+            && !used.discard
+            && !used.uav_writes
+            && !used.rovs
+            && !self.outputs.iter().any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20))
+    }
+
     /// The user-data buffer's annotation carries its size, known only now.
     fn fix_user_data_size(&mut self, size: u32) {
         let old = [self.m.i32(13), self.m.i32(u32::MAX)];
@@ -1474,6 +1494,11 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+fn early_depth_recover() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| super::lower::env_switch_on("LARP_EARLY_DEPTH_RECOVER"))
 }
 
 fn program_signature(elements: &[SigElement], input: bool) -> Vec<u8> {
@@ -1603,5 +1628,32 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn early_depth_recover_rejects_discard_uav_rov_depth_export_and_quad_mask() {
+        let mut s = Shader::new(true);
+        let clean = super::super::bitcode::opt::Usage::default();
+        assert!(s.can_recover_early_depth(&clean));
+        assert!(!s.can_recover_early_depth(&super::super::bitcode::opt::Usage { discard: true, ..clean }));
+        assert!(!s.can_recover_early_depth(&super::super::bitcode::opt::Usage { uav_writes: true, ..clean }));
+        assert!(!s.can_recover_early_depth(&super::super::bitcode::opt::Usage { rovs: true, ..clean }));
+        s.quad_mask = true;
+        assert!(!s.can_recover_early_depth(&clean));
+        s.quad_mask = false;
+        s.outputs.push(SigElement {
+            name: "SV_Depth".to_owned(),
+            index: 0,
+            kind: 17,
+            comp: 3,
+            row: Some(0),
+            cols: 1,
+            usage: 1,
+            interp: 0,
+            col: 0,
+            half: false,
+        });
+        assert!(!s.can_recover_early_depth(&clean));
+        assert!(!Shader::new(false).can_recover_early_depth(&clean));
     }
 }

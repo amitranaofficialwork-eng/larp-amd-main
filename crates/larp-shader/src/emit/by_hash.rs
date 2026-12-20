@@ -58,13 +58,51 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
+fn code_rules_for(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+    code_rules_with(len, fnv, sun_tile_pack)
+}
+
+fn code_rules_with(len: usize, fnv: u64, sun_pack: impl Fn() -> bool) -> impl Iterator<Item = &'static Code> {
+    let matches = move |r: &&Code| r.len == len && r.fnv == fnv;
+    let sun = SUN_TILE_PACK.iter().filter(move |r| matches(r) && sun_pack());
+    CODE.iter()
+        .filter(matches)
+        .chain(sun)
+        .filter(|r| r.every_host || super::host_uses_wave32())
+}
+
+// Adapted from @frizzynero (nerofrizzy/Whiskey v0.1.1, GPL-3.0) through upstream
+// vodka: the sun's shadow tiles in 2f03a2df10503cef, whose packing loses the
+// low nibble of the OR reduction and leaves black squares in sunlight.
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
+fn sun_tile_pack() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SUN_TILE_PACK").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 pub(super) fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
-    CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
-        .filter(move |r| r.len == len && r.fnv == fnv)
+    code_rules_for(len, fnv)
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -333,6 +371,24 @@ const EXCHANGED_ADDS: &[u64] = include!("by_hash/exchanged_adds.rs");
 /// start but not its end. What the program reads past its view: with the entries.
 const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs");
 
+/// Programs whose samples of the console's 2D array dimension read a cube array
+/// (far streetlamps, PandaChanMan#1221). On unless `LARP_CUBE_ARRAYS=0`.
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+/// Programs whose rounding point samples are nudged into their texel
+/// (sun shadow min/max pyramid). On unless `LARP_ROUNDED_POINT_SAMPLES=0`.
+const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
+
+fn rounded_point_samples_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_ROUNDED_POINT_SAMPLES").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+fn cube_arrays_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -356,6 +412,10 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// Byte offset of a cube-array `image_sample_lz` (`CUBE_ARRAYS`).
+    pub cube_array_sample: Option<usize>,
+    /// Nudge rounding point samples by 1/512 texel (`ROUNDED_POINT_SAMPLES`).
+    pub rounded_points: bool,
 }
 
 /// The lowering details of the program in `c`.
@@ -380,6 +440,10 @@ fn lowering_of(h: u64) -> Lowering {
         uint_buffer: (classifier_uint()
             && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
         .then_some((4, 480)),
+        cube_array_sample: cube_arrays_on()
+            .then(|| CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1))
+            .flatten(),
+        rounded_points: rounded_point_samples_on() && ROUNDED_POINT_SAMPLES.contains(&h),
     }
 }
 
@@ -407,6 +471,8 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             uint_buffer: None,
+            cube_array_sample: None,
+            rounded_points: false,
         }) };
 }
 
@@ -552,7 +618,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, uint_buffer,
+            bounded_scalar_reads, uint_buffer, cube_array_sample, rounded_points,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -576,6 +642,13 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         // as it was.
         if bounded_scalar_reads {
             f.u64(9);
+        }
+        if let Some(off) = cube_array_sample {
+            f.u64(10);
+            f.usize(off);
+        }
+        if rounded_points {
+            f.u64(11);
         }
         any = true;
     }

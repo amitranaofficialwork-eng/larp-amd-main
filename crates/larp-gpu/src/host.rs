@@ -1343,8 +1343,41 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// Drops what waited for submissions up to `finished`.
 /// `RETIRED` (which may hold completion actions like `rt::Remake`) is always
 /// dropped synchronously before returning; `RETIRED_RELEASE` (release-only COM
-/// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
-/// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
+/// uploads/shadows) is capped to `LARP_RETIRE_RELEASE_BATCH` entries per call
+/// (default `4096`, `0` = unlimited) so huge eviction storms never stall the
+/// submission thread (inspired by Victory Bogdy V3.0.0 batched fence release).
+fn retire_release_batch() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_RETIRE_RELEASE_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4096)
+    })
+}
+
+fn take_retired_release_batch(
+    entries: &mut Vec<ReleaseEntry>,
+    finished: u64,
+    limit: usize,
+) -> Vec<ReleaseEntry> {
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let cap = if limit == 0 { usize::MAX } else { limit };
+    let mut done = Vec::new();
+    let mut keep = Vec::with_capacity(entries.len());
+    for entry in std::mem::take(entries) {
+        if entry.0 <= finished && done.len() < cap {
+            done.push(entry);
+        } else {
+            keep.push(entry);
+        }
+    }
+    *entries = keep;
+    done
+}
+
 fn bury(finished: u64) {
     sweepfree::bury(finished);
     let done: Vec<(u64, Retired)> = {
@@ -1360,17 +1393,11 @@ fn bury(finished: u64) {
         }
     };
     drop_retired(done.into_iter().map(|(_, object)| object));
-    // (ours: what was retired for its release alone; let go here)
-    let release_done: Vec<ReleaseEntry> = {
+    // (ours: what was retired for its release alone; bounded per bury tick)
+    let limit = retire_release_batch();
+    let release_done = {
         let mut retired = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner());
-        if retired.is_empty() {
-            return;
-        }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
-        *retired = keep;
-        done
+        take_retired_release_batch(&mut retired, finished, limit)
     };
     drop(release_done);
 }
@@ -13863,6 +13890,7 @@ impl HostList {
                 add(if unique { ScopedSources } else { FallbackSources }, 1);
             }
         }
+        let _ = constants;
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -13871,13 +13899,10 @@ impl HostList {
                 // ordering for these and any unclassified source.
                 constant_copy::before(&self.list7, self.compute, &shadow.buffer, buffer, *readable, unique);
             } else {
-                if *readable {
-                    self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                }
-                self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                // Enhanced buffer barriers, not a legacy UAV barrier: the copy
+                // must see compute shader UAV writes to the shadow (e.g. weather
+                // particle GPU counters for falling rain streaks).
+                crate::barriers::card_copy_before(self, Some(&shadow.buffer), buffer, *readable);
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             if let Some(zeros) = zeros {
@@ -13886,7 +13911,7 @@ impl HostList {
             if scoped {
                 constant_copy::after(&self.list7, self.compute, buffer);
             } else {
-                self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+                crate::barriers::card_copy_after(self, Some(&shadow.buffer), buffer);
             }
             *readable = true;
             self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -16566,6 +16591,8 @@ impl Host {
             // `read` leaves subresources whose layout merely allows a copy (COMMON, GENERIC_READ, the direct queue's)
             // where they are, and a legacy barrier from a state the texture is not in is undefined (on AMD it can
             // leave compression metadata wrong). Taken there for the tag and back with `unread`.
+            // Sharpening turned off: its idle scratch texture goes (#3741).
+            crate::sharpen::trim_disabled();
             let exact: Vec<[crate::barriers::Texture; 2]> = if whole && crate::xefg::presents() {
                 shown
                     .layouts()

@@ -63,6 +63,9 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// Live override of the launcher's Rain fix (`apps/larp` `rain.rs`); its
+    /// default follows `LARP_RAIN_FIX`.
+    RainFix,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -87,6 +90,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::Language => Some("English"),
+            Target::RainFix => Some("launcher"),
             Target::FirstPerson => Some("off"),
             Target::ScreenEffect(_) => Some("on"),
         }
@@ -109,7 +113,8 @@ impl Target {
             | Target::TextureDetail
             | Target::FirstPerson
             | Target::ScreenEffect(_)
-            | Target::Language => false,
+            | Target::Language
+            | Target::RainFix => false,
         }
     }
 }
@@ -554,6 +559,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the title's shaders are translated with it once, at start"),
         env: Some("LARP_HEAT_HAZE"),
+    },
+    Setting {
+        key: "rain_fix",
+        page: Page::Picture,
+        label: "Rain fix (F10 override)",
+        about: "Follows launcher by default (LARP_RAIN_FIX). On remaps dry free-roam wet weather to rain on build 1.0.2.1; missions and cutscenes keep their own.",
+        target: Target::RainFix,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_RAIN_FIX"),
     },
     Setting {
         key: "first_person",

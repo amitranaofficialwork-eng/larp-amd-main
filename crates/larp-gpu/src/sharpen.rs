@@ -48,7 +48,8 @@
 //! picture stays as DLSS made it.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -60,11 +61,36 @@ use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
+/// Sharpening was turned off: the scratch texture is dropped at the next
+/// present (`trim_disabled`).
+static TRIM_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
-    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
-    ASKED.store(s.to_bits(), Relaxed);
+    // Off always has zero bits, including for negative zero and values that
+    // round to zero.
+    let s = if strength.is_finite() && strength > 0.0 { strength.min(1.0) as f32 } else { 0.0 };
+    if ASKED.swap(s.to_bits(), AcqRel) != 0 && s == 0.0 {
+        TRIM_DISABLED.store(true, Release);
+    }
+}
+
+/// Drops the idle scratch texture once sharpening is off, at a present
+/// (driver work stays out of the settings callback). Lists already recorded
+/// hold their own references to it (#3741).
+pub(crate) fn trim_disabled() {
+    if TRIM_DISABLED.load(Relaxed)
+        && TRIM_DISABLED.swap(false, AcqRel)
+        && let Some(Some(pass)) = PASS.get()
+    {
+        drop(take_disabled_copy(&ASKED, &pass.copy));
+    }
+}
+
+fn take_disabled_copy<T>(asked: &AtomicU32, copy: &Mutex<Option<T>>) -> Option<T> {
+    let mut copy = copy.lock().unwrap_or_else(|e| e.into_inner());
+    // Sharpening may have been turned on again while the request waited.
+    (asked.load(Relaxed) == 0).then(|| copy.take()).flatten()
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -213,8 +239,9 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
