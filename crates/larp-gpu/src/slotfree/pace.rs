@@ -1,11 +1,12 @@
 //! Soft wall-time budget for completed view slots. Protected by QUEUE.
 //! At most one ordinary drainer owns it. A concurrent caller never waits
-//! for a callback and can still stamp new entries or enforce LIMIT.
-use super::{FRAMES, LIMIT};
+//! for a callback.
+use super::LIMIT;
 use std::sync::OnceLock;
 
 pub(super) const CHUNK: usize = 64;
 const FRAME_NS: u64 = 2_000_000;
+const FRAMES: u64 = 4;
 const HIGH_WATER: usize = LIMIT / 2;
 
 pub(super) fn enabled() -> bool {
@@ -80,7 +81,7 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::Queue;
+    use super::super::{Queue, frames_for};
 
     #[test]
     fn both_callers_share_the_clock_and_never_steal_an_active_drain() {
@@ -106,34 +107,32 @@ mod tests {
             q.push(i, 1);
         }
         q.push(150, 2);
-        q.stamp(4, 8);
+        let wait = frames_for(3);
+        q.stamp(5, 7, true, wait);
         assert!(!q.eligible(7));
-        assert!(q.take_stamped(4, 7, CHUNK).0.is_empty());
-        assert_eq!(q.take_stamped(4, 8, CHUNK).0, (0..64).collect::<Vec<_>>());
+        assert!(q.take_stamped(5, 7, CHUNK).0.is_empty());
+        assert_eq!(q.take_stamped(5, 8, CHUNK).0, (0..64).collect::<Vec<_>>());
         assert_eq!(q.stamped, 86);
-        q.stamp(5, 15);
-        assert!(q.take_stamped(5, 8, 0).0.is_empty());
-        assert_eq!(q.take_stamped(5, 8, CHUNK).0, (64..128).collect::<Vec<_>>());
-        assert_eq!(q.take_stamped(5, 8, CHUNK).0, (128..150).collect::<Vec<_>>());
+        q.stamp(6, 14, true, wait);
+        assert!(q.take_stamped(6, 8, 0).0.is_empty());
+        assert_eq!(q.take_stamped(6, 8, CHUNK).0, (64..128).collect::<Vec<_>>());
+        assert_eq!(q.take_stamped(6, 8, CHUNK).0, (128..150).collect::<Vec<_>>());
         assert_eq!(q.stamped, 1);
         assert!(!q.eligible(14));
-        assert_eq!(q.take_stamped(6, 15, CHUNK), (vec![150], 0, 4));
+        assert_eq!(q.take_stamped(7, 15, CHUNK), (vec![150], 5));
         assert_eq!(q.stamped, 0);
         assert!(q.entries.is_empty());
     }
 
     #[test]
-    fn busy_overflow_removes_only_the_excess() {
+    fn busy_permit_holds_stamped_entries_even_above_limit() {
         let mut q = Queue::new();
         for i in 0..=LIMIT {
             q.push(i as u64, 10);
         }
-        q.stamp(13, 9);
-        assert_eq!(q.take_stamped(13, 8, Permit::Busy.limit()), (vec![0], 1, 3));
-        assert_eq!(q.stamped, LIMIT);
-        q.push(99_999, 13);
-        assert_eq!(q.take_stamped(13, 9, Permit::Busy.limit()), (vec![1], 0, 3));
-        assert_eq!(q.entries.len(), LIMIT);
-        assert_eq!(q.stamped, LIMIT - 1);
+        q.stamp(14, 8, true, frames_for(3));
+        assert_eq!(q.take_stamped(14, 9, Permit::Busy.limit()), (Vec::new(), 0));
+        assert_eq!(q.stamped, LIMIT + 1);
+        assert_eq!(q.take_stamped(14, 9, CHUNK).0.len(), CHUNK);
     }
 }

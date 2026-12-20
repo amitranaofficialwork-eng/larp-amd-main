@@ -1480,8 +1480,8 @@ function Preset-List {
         foreach ($pt in $parts) { foreach ($k in $pt.Keys) { $out[$k] = $pt[$k] } }
         $out
     }
-    $playAdv = { param([string]$sz) "NO_MODS=1; DISPLAY_SIZE=$sz; HEAP_DIRECT=1; HEAP_DIRECT_FAST=1; FRAME_CATCH_UP=1; ANISOTROPY=16" }
-    $fgAdv = { param([string]$sz) "NO_MODS=1; DISPLAY_SIZE=$sz; HEAP_DIRECT=1; HEAP_DIRECT_FAST=1; FRAME_CATCH_UP=1; ANISOTROPY=16; EVEN_PACING=1" }
+    $playAdv = { param([string]$sz) "NO_MODS=1; DISPLAY_SIZE=$sz; FRAME_CATCH_UP=1; ANISOTROPY=16" }
+    $fgAdv = { param([string]$sz) "NO_MODS=1; DISPLAY_SIZE=$sz; FRAME_CATCH_UP=1; ANISOTROPY=16; EVEN_PACING=1" }
     $m = [char]0xB7
     @(
         # --- PS5 Pro (High RT & Ultra BVH on Series X pools) ---

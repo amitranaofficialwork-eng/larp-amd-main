@@ -45,8 +45,11 @@ foreach ($preset in $all) {
                 throw "Benchmark preset $($preset.id) must stay untouched for A/B fairness"
             }
         } else {
-            if ($r.advanced -notlike '*HEAP_DIRECT_FAST=1*' -or $r.advanced -notlike '*FRAME_CATCH_UP=1*') {
-                throw "Play preset $($preset.id) missing HEAP_DIRECT_FAST=1 or FRAME_CATCH_UP=1"
+            if ($r.advanced -like '*HEAP_DIRECT=*' -or $r.advanced -like '*HEAP_DIRECT_FAST=*') {
+                throw "Play preset $($preset.id) must leave LARP_HEAP_DIRECT off for safe 8-shard written_sharded"
+            }
+            if ($r.advanced -notlike '*FRAME_CATCH_UP=1*') {
+                throw "Play preset $($preset.id) missing FRAME_CATCH_UP=1"
             }
         }
         if ($preset.cat -eq 'fg') {

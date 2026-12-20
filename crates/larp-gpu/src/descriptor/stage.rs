@@ -781,7 +781,43 @@ fn mark_met(kept: &Kept) {
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
-    if end <= start {
+    invalidate((start < end).then_some((start, end)).into_iter());
+}
+
+/// A placed texture's lookup at `address` changed (`crate::resource`'s
+/// `object_changed`): the staged views there are made again.
+pub(crate) fn placed_texture_changed(address: u64) {
+    placed_textures_changed(&[address]);
+}
+
+/// [`placed_texture_changed`] for every address of a batch, told as one
+/// change (the pager's unmap evicts placed textures in batches:
+/// `crate::resource::PlacedEvicted`). From vodka v0.8.1.
+pub(crate) fn placed_textures_changed(addresses: &[u64]) {
+    invalidate(addresses.iter().filter_map(|&at| Some((at, at.checked_add(1)?))));
+}
+
+/// Appends one batch's ranges under count `seq`. Old batches leave whole:
+/// a cursor never sees only the tail of one ([`changes_in`]).
+fn record_changes(log: &mut VecDeque<(u64, u64, u64)>, seq: u64, ranges: impl Iterator<Item = (u64, u64)>) {
+    for (start, end) in ranges {
+        if log.len() == LOG {
+            let oldest = log[0].0;
+            if oldest == seq {
+                log.clear();
+                log.push_back((seq, 0, u64::MAX));
+                return;
+            }
+            while log.front().is_some_and(|c| c.0 == oldest) {
+                log.pop_front();
+            }
+        }
+        log.push_back((seq, start, end));
+    }
+}
+
+fn invalidate(ranges: impl Iterator<Item = (u64, u64)> + Clone) {
+    if ranges.clone().next().is_none() {
         return;
     }
     {
@@ -789,28 +825,29 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        record_changes(&mut log, seq, ranges.clone());
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
     // the log, [`take_kept`].)
     if let Some(ranged) = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            clear_answer(entry_made(i), generation);
-        });
-        count_n(N::Looked, looked);
-        count_n(N::Searched, searched);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                clear_answer(entry_made(i), generation);
+            });
+            count_n(N::Looked, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The same for the entries of placed textures and mip handles.
     if let Some(ranged) = RANGED_ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
-            clear_answer(PLACED_TABLE.made(i), generation);
-        });
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |i, &generation| {
+                clear_answer(PLACED_TABLE.made(i), generation);
+            });
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views kept by address whose range it meets: said on the view,
     // which answers no more ([`take_placed`] makes it again at its next
@@ -820,15 +857,20 @@ pub(crate) fn changed(start: u64, end: u64) {
     // (After the count, as above. Nothing is dropped here: the index lets
     // go of a view only where its map does.)
     if let Some(ranged) = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        let (looked, searched) = ranged.meeting(start, end, |_, kept| mark_met(kept));
-        count_n(N::LookedPlaced, looked);
-        count_n(N::Searched, searched);
+        for (start, end) in ranges.clone() {
+            let (looked, searched) = ranged.meeting(start, end, |_, kept| mark_met(kept));
+            count_n(N::LookedPlaced, looked);
+            count_n(N::Searched, searched);
+        }
     }
     // The views of per-frame memory it meets: their slots are their sets'
     // no more. None lies outside the memory the sets' views have lain in.
     // (Read after the count: a view made there meanwhile sees the change
     // in the log, [`FrameSet::add`].)
-    if FRAMED_FROM.load(SeqCst) >= end || FRAMED_TO.load(SeqCst) <= start {
+    let from = FRAMED_FROM.load(SeqCst);
+    let to = FRAMED_TO.load(SeqCst);
+    let ranges = ranges.filter(|&(start, end)| from < end && start < to);
+    if ranges.clone().next().is_none() {
         count(N::PastFrames);
         return;
     }
@@ -850,14 +892,13 @@ pub(crate) fn changed(start: u64, end: u64) {
         }
     }
     for set in stack_sets[..stack_len].iter().flatten().chain(&spill) {
-        if !set.filter.may_meet(start, end) {
+        if !ranges.clone().any(|(start, end)| set.filter.may_meet(start, end)) {
             continue;
         }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
         count_n(N::LookedFramed, inner.ranges.len() as u64);
         for &(from, to, slot) in &inner.ranges {
-            if from < end
-                && start < to
+            if ranges.clone().any(|(start, end)| from < end && start < to)
                 && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
             {
                 moved_now();
@@ -928,7 +969,10 @@ pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
 }
 
 fn met_in(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
-    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+    let met_look = MET_LOOK as usize;
+    // More than `MET_LOOK` ranges newer than the stamp (a batch is one
+    // count for many ranges, so the ranges are counted, not the counts).
+    (log.len() > met_look && log[log.len() - met_look - 1].0 > stamp)
         || log.front().is_some_and(|c| c.0 > stamp.saturating_add(1))
         || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }

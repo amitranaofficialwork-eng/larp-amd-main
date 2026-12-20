@@ -718,9 +718,14 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, refused_interv
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let [placed, placed_hosted, placed_bytes] = crate::resource::placed_census();
     tracing::info!(
         pools = %pools,
         free_in_layer_heaps_mb = free,
+        placed_textures = placed,
+        placed_hosted,
+        placed_hosted_mb = mb(placed_bytes),
+        placed_evicted_held = crate::resource::placed_evicted_held(),
         card_mb = mb(f.used),
         peak_card_mb = mb(PEAK_USED.load(Relaxed)),
         system_budget_mb = mb(f.system),

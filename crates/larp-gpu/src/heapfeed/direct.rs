@@ -301,12 +301,19 @@ pub(super) fn try_begin_fast(pieces: &[(usize, usize)], start: usize) -> Option<
         return None;
     }
     let cut_guard = CUT_GATE.read().unwrap_or_else(|e| e.into_inner());
-    if post_cut() {
+    let finished = crate::host::finished();
+    let cut = CUT.load(Acquire);
+    // Until all uses of aliased views across later submissions are tracked,
+    // never overwrite a stripe while submissions are in flight (module header).
+    if !idle(crate::host::started(), finished, cut, EXECUTED.load(Acquire)) {
         return None;
     }
     let guards = lock_stripes(mask);
     let finished = crate::host::finished();
     let cut = CUT.load(Acquire);
+    if !idle(crate::host::started(), finished, cut, EXECUTED.load(Acquire)) {
+        return None;
+    }
     for &(a, b) in pieces {
         if m.check(a - start, b - start, finished, cut) != Verdict::InPlace {
             return None;
@@ -331,16 +338,21 @@ pub(super) fn try_begin_fast(pieces: &[(usize, usize)], start: usize) -> Option<
 pub(super) fn try_begin_slow(from: usize, to: usize) -> Option<(StripeGuards, u64)> {
     let m = MARKS.get()?;
     let cut_guard = CUT_GATE.read().unwrap_or_else(|e| e.into_inner());
-    if post_cut() {
+    let bytes = (to - from) as u64;
+    if !idle(crate::host::started(), crate::host::finished(), CUT.load(Acquire), EXECUTED.load(Acquire)) {
         COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        COUNTS[5].fetch_add(bytes, Relaxed);
         return None;
     }
     let guards = lock_stripes(stripe_mask(from, to));
     let finished = crate::host::finished();
     let cut = CUT.load(Acquire);
+    if !idle(crate::host::started(), finished, cut, EXECUTED.load(Acquire)) {
+        COUNTS[4].fetch_add(1, Relaxed);
+        COUNTS[5].fetch_add(bytes, Relaxed);
+        return None;
+    }
     let verdict = m.check(from, to, finished, cut);
-    let bytes = (to - from) as u64;
     match verdict {
         Verdict::InPlace => {
             m.wrote(from, to, cut);
